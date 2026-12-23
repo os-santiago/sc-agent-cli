@@ -76,6 +76,7 @@ test itself. No API keys, no real provider, no secrets — `SC_*` and
   `lastManifest()` (parse the manifest off stdout).
 - `cli-smoke.test.ts` — offline command coverage.
 - `chat-exit-codes.test.ts` — the headless exit-code matrix.
+- `telemetry-fd.test.ts` — run summary v2 on a launcher-owned descriptor: one schema-valid line per exit path, closed-descriptor tolerance, content-freedom canaries (#640).
 
 Each test uses its own mock server (ephemeral port) and temp workspace;
 `HOME`/`USERPROFILE` are pointed inside the workspace so `~/.sc-agent` state

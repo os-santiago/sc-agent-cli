@@ -404,6 +404,23 @@ On exhaustion the run emits `SC_BUDGET_EXCEEDED tokens` and exits with code **22
 
 ---
 
+### SC_TELEMETRY_FD
+
+Descriptor number on which a launcher wants the content-free **run summary v2** (#640). Equivalent of `--telemetry-fd <n>`; the flag wins when both are set. On every exit path scc writes exactly one JSON line to that descriptor, validated by [`schemas/run-telemetry.v2.schema.json`](../schemas/run-telemetry.v2.schema.json): exit kind and budget kind, no-change cause, per-tool ok/error/refused counts, refused writes, per-step prompt/completion tokens and request bytes, model-wait vs total time, files written and a rewrites-per-file histogram, and the engine version/revision. It never carries paths, arguments, file contents, prompts, model text, environment values or secrets, and the line is at most 32 KiB.
+
+The descriptor belongs to the launcher. A value that is not a number, names a standard stream (`0`–`2`), or refers to a descriptor that is not open is reported once on stderr and telemetry is skipped; the run and its exit code are unaffected. On Linux scc swaps the inherited descriptor for a private close-on-exec copy at startup, so tool child processes can neither write to it nor keep it open after scc exits.
+
+**Default:** unset (no telemetry)
+
+```bash
+# The launcher keeps the read end; scc writes one line on fd 3 at exit.
+SC_TELEMETRY_FD=3 scc chat -yq --prompt-file task.md 3>telemetry.jsonl
+```
+
+See [non-interactive mode — Run summary v2](non-interactive-mode.md#run-summary-v2-telemetry-fd).
+
+---
+
 ### SC_HUD
 
 Forces the interactive status bar (HUD) on or off — wins over `settings.hud` in config.

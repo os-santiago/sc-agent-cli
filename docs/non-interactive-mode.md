@@ -130,6 +130,7 @@ sc -yq "run npm test and report results"
 | `-yq` | Combined: auto-approve + quiet | Fully automated scripts |
 | `--output-format json` | Emit *only* the JSON run manifest on stdout | Machine consumers (CI workers, dashboards) |
 | `--summary-file <path>` / `--output-file <path>` | Also write the manifest to a file | Artifact collection, cost accounting |
+| `--telemetry-fd <n>` | Write the content-free run summary v2 to a launcher-owned descriptor on exit (env: `SC_TELEMETRY_FD`) | Engine performance metrics that the run itself cannot overwrite |
 | `--devcontainer` | Run the agent inside the repo `.devcontainer` image | CI/prod parity, toolchain drift prevention |
 | `--role <planner\|executor\|reviewer>` | Pin the headless run to a single orchestration phase (env: `SC_ROLE`) | Running one pipeline step under a role-specific model |
 
@@ -188,6 +189,53 @@ or, on fallback:
   "status": "devcontainer_unavailable", "reason": "cli_missing",
   "config_path": ".devcontainer/devcontainer.json"}
 ```
+
+---
+
+## Run Summary v2 (`--telemetry-fd`)
+
+`--telemetry-fd <n>` (or `SC_TELEMETRY_FD=<n>`) names a descriptor that the
+launcher opened and owns: a pipe, a memfd or a file. When scc exits, by any
+path (success, a budget stop, livelock, no changes, a provider, auth or usage
+error, or `SIGINT`/`SIGTERM`), it writes exactly one JSON line there. The line
+validates against
+[`schemas/run-telemetry.v2.schema.json`](../schemas/run-telemetry.v2.schema.json)
+(`schemaVersion: 2`). Unlike the run manifest, it never touches the workspace,
+so code that the run executes cannot overwrite it.
+
+```bash
+scc chat -yq --prompt-file task.md --telemetry-fd 3 3>telemetry.jsonl
+```
+
+| Field | Meaning |
+| --- | --- |
+| `exitCode`, `exitKind` | The real exit status and its kind (`success`, `no_changes`, `not_actionable`, `budget_exceeded`, `livelock`, `provider_error`, `provider_exhausted`, `auth_error`, `error`, `interrupted`) |
+| `budgetKind` | `steps`, `seconds` or `tokens` on exit 22, else `none`; exit 22 alone does not say which budget fired |
+| `noChangeCause` | On exit 10/11: `not_actionable`, `blocked`, `review_completed`, `explicit_verdict`, `writes_refused`, `writes_failed` or `no_write_attempted` |
+| `errorClass`, `signal`, `runStarted` | Closed error class (failover class, `empty_response`, `auth`), the signal on 130/143, and whether the agent loop started |
+| `tools.byTool` | Per registered tool: `ok`, `error` and `refused` counts (unregistered names count under `_unknown`) |
+| `refusedWrites` | Policy-refused calls that were workspace mutations |
+| `steps[]` | Per model call: `promptTokens`, `completionTokens`, `cachedTokens`, `usageReported`, `requestBytes`, `modelWaitMs`, `toolCalls`, `failed`; the first 128 calls (`stepsDropped` counts the rest, totals cover all) |
+| `tokens`, `requestBytes` | Totals; request bytes as `max`, `p50` and `total` |
+| `timing` | `modelWaitMs` (provider wait, including retries) vs `runMs` (agent loop) vs `totalMs` (engine start to the write) |
+| `files` | `filesWritten` (distinct files written by `write_file`/`edit_file`) and `rewritesPerFile` (rewrite count to number of files; no paths) |
+| `engine` | `version` and `revision`, the git commit when scc runs from a source checkout, else `null` |
+
+Guarantees:
+
+- **Content-free.** Only counts, durations, closed enums, the engine version
+  and revision, and registered tool names. It never carries paths, arguments,
+  file contents, prompts, model text, environment values or secrets.
+- **Bounded.** The line is at most 32 KiB, below the default Linux pipe
+  capacity, so the write cannot block on a launcher that reads after exit.
+  Larger summaries shed per-step records first and set `truncated: true`.
+- **Never fatal.** An invalid value, or a descriptor that is not open or
+  fails to accept the write, is one stderr note; the run and its exit code
+  are unchanged.
+- **Launcher-owned.** On Linux, scc replaces the inherited descriptor at
+  startup with a private close-on-exec copy, so tool child processes cannot
+  write to it or hold it open after scc exits.
+- **Additive.** The stdout manifest and `--summary-file` keep their v1 shape.
 
 ---
 

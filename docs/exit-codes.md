@@ -40,6 +40,11 @@ manifest remains the last stdout line on every batch exit, signals included);
 under `--output-format json` markers move to **stderr** so stdout carries the
 manifest only. `Error:` lines always go to stderr.
 
+The content-free run summary v2 (`--telemetry-fd`, see
+[non-interactive mode](non-interactive-mode.md#run-summary-v2-telemetry-fd))
+mirrors this table as `exitKind` and adds `budgetKind`
+(`steps`/`seconds`/`tokens`) for exit `22`.
+
 ## Mapping rules
 
 Errors thrown by a run are classified by `classifyError()`

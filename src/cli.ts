@@ -19,9 +19,19 @@ import { classifyError } from './utils/exit-codes.js';
 import { isAgentRole, AGENT_ROLES } from './core/roles.js';
 import type { AgentRole } from './core/roles.js';
 import type { DevcontainerRunInfo } from './core/devcontainer.js';
+import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv, getTelemetrySink, telemetryErrorClass } from './utils/telemetry.js';
 
 const require = createRequire(import.meta.url);
 const { version: packageVersion } = require('../package.json') as { version: string };
+
+// #640 run summary v2 on a launcher-owned descriptor. Installed before
+// argument parsing so every exit — including usage errors commander reports —
+// writes exactly one content-free summary from the process 'exit' event. An
+// unusable descriptor is a stderr note, never a failure.
+installTelemetrySink(telemetryFdFromArgv(process.argv.slice(2)), process.env, {
+  version: packageVersion,
+  revision: () => resolveEngineRevision(),
+});
 
 const program = new Command();
 
@@ -51,6 +61,7 @@ program
   .option('--summary-file <path>', 'Write the JSON run manifest to this file on exit (headless mode)')
   .option('--output-file <path>', 'Alias of --summary-file (headless mode)')
   .option('--output-format <format>', 'Batch stdout format: "text" (default) or "json" (manifest only)')
+  .option('--telemetry-fd <n>', 'Write the content-free run summary v2 (JSON line) to this launcher-owned descriptor on exit (env: SC_TELEMETRY_FD)')
   .option('--max-steps <n>', 'Stop gracefully after N tool executions (env: SC_MAX_STEPS)')
   .option('--max-seconds <n>', 'Stop gracefully after N seconds of wall-clock time (env: SC_MAX_SECONDS)')
   .option('--max-total-tokens <n>', 'Stop gracefully when estimated session tokens exceed N (env: SC_MAX_TOTAL_TOKENS)')
@@ -328,6 +339,7 @@ program
       // natural early exit; the ref'd timer forces termination (MCP children
       // can otherwise hold the event loop open).
       const exitCode = classifyError(err);
+      getTelemetrySink()?.setOutcome({ errorClass: telemetryErrorClass(err) });
       process.exitCode = exitCode;
       setTimeout(() => process.exit(exitCode), 50);
     }

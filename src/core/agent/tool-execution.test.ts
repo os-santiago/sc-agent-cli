@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { executeToolCall, executeToolCalls, type ToolExecutionDeps, type ToolUseRecord } from './tool-execution.js';
 import { RunAudit } from './audit.js';
 import type { ToolCall } from '../types.js';
+import type { ToolOutcomeRecord } from '../../utils/telemetry.js';
 import type { ProjectConfig } from '../types.js';
 
 let workspace: string;
@@ -107,4 +108,32 @@ test('executeToolCalls preserves call order in results', async () => {
   ]);
   assert.deepEqual(results.map(r => r.tool_call_id), ['first', 'second', 'third']);
   assert.match(results[2].content, /Unknown tool/);
+});
+
+test('#640 onToolOutcome: ok/error/refused, unknown names as null, file keys for writes only', async () => {
+  const records: ToolOutcomeRecord[] = [];
+  const deps = makeDeps({ onToolOutcome: (r) => records.push(r) });
+  await executeToolCall(deps, call('CANARY_unregistered_tool', '{}', 'u'));
+  await executeToolCall(deps, call('list_dir', '{not json', 'p'));
+  await executeToolCall(deps, call('write_file', JSON.stringify({ path: 'a.txt', content: 'x' }), 'w1'));
+  await executeToolCall(deps, call('write_file', JSON.stringify({ path: './a.txt', content: 'y' }), 'w2'));
+  await executeToolCall(deps, call('read_file', JSON.stringify({ path: '../outside.txt' }), 'r'));
+  await executeToolCall(deps, call('read_file', JSON.stringify({ path: 'missing.txt' }), 'm'));
+  const roDeps = makeDeps({ readOnlyPhase: true, onToolOutcome: (r) => records.push(r) });
+  await executeToolCall(roDeps, call('write_file', JSON.stringify({ path: 'b.txt', content: 'z' }), 'ro'));
+
+  assert.deepEqual(records.map((r) => [r.tool, r.outcome, r.mutating]), [
+    [null, 'error', false],
+    ['list_dir', 'error', false],
+    ['write_file', 'ok', true],
+    ['write_file', 'ok', true],
+    ['read_file', 'refused', false],
+    ['read_file', 'error', false],
+    ['write_file', 'refused', true],
+  ]);
+  // Same file through two spellings → one identity (rewrite counting).
+  assert.ok(records[2].fileKey);
+  assert.equal(records[2].fileKey, records[3].fileKey);
+  assert.equal(records[0].fileKey, undefined);
+  assert.equal(records[4].fileKey, undefined);
 });

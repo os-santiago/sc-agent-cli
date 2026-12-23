@@ -1,0 +1,770 @@
+// Run summary v2: content-free engine telemetry on a launcher-owned fd (#640).
+//
+// A launcher (e.g. os-santiago/ai-sdlc's executor) passes an open descriptor
+// with `--telemetry-fd <n>` / SC_TELEMETRY_FD and reads one JSON line from it
+// after the process exits. Unlike the run manifest (`--summary-file`), the
+// summary never touches the workspace, so code that the run executes cannot
+// overwrite it. The JSON Schema lives in schemas/run-telemetry.v2.schema.json.
+//
+// Contract:
+//   * written exactly once, from the process 'exit' event, on every exit
+//     path that runs JavaScript at all (success, budget, livelock,
+//     no-changes, provider/auth/usage errors, SIGINT/SIGTERM);
+//   * content-free: only counts, durations, closed enums, the engine
+//     version/revision and the names of *registered* tools — never paths,
+//     arguments, file contents, prompts, model text, env values or secrets;
+//   * bounded: the serialized line never exceeds TELEMETRY_MAX_BYTES, which
+//     stays below the default Linux pipe capacity so the write cannot block
+//     on a launcher that reads only after exit;
+//   * never fatal: an unusable descriptor is reported once on stderr and
+//     telemetry is skipped — the run and its exit code are unaffected.
+
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { EXIT_CODES, classifyError } from './exit-codes.js';
+import { ProviderFailoverError } from '../core/failover.js';
+
+export const TELEMETRY_SCHEMA_VERSION = 2 as const;
+export const TELEMETRY_FD_ENV = 'SC_TELEMETRY_FD';
+/** Hard cap on the serialized summary line (bytes, including the newline). */
+export const TELEMETRY_MAX_BYTES = 32 * 1024;
+/** Per-step records kept (first N model calls); totals still cover every step. */
+export const TELEMETRY_MAX_STEPS = 128;
+/** Distinct tool names reported individually; the rest fold into `_other`. */
+export const TELEMETRY_MAX_TOOLS = 48;
+/** Upper bound on the requestBytes samples kept for the p50 computation. */
+const MAX_BYTE_SAMPLES = 4096;
+
+/** Tool-name buckets that never carry a model- or user-chosen string. */
+export const UNKNOWN_TOOL = '_unknown';
+export const OTHER_TOOL = '_other';
+const TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const REWRITE_BUCKETS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10+'] as const;
+
+export type TelemetryExitKind =
+  | 'success'
+  | 'no_changes'
+  | 'not_actionable'
+  | 'budget_exceeded'
+  | 'livelock'
+  | 'provider_error'
+  | 'provider_exhausted'
+  | 'auth_error'
+  | 'error'
+  | 'interrupted';
+
+export type TelemetryBudgetKind = 'steps' | 'seconds' | 'tokens' | 'none';
+
+/**
+ * Why a clean zero-mutation run changed nothing. Derived from counters and
+ * the explicit verdict markers only — never from model prose.
+ */
+export type NoChangeCause =
+  | 'not_actionable'      // explicit/heuristic NOT_ACTIONABLE (exit 11)
+  | 'blocked'             // explicit/heuristic BLOCKED (exit 11)
+  | 'review_completed'    // reviewer phase returned an explicit verdict
+  | 'explicit_verdict'    // VERDICT: NO_CHANGES / COMPLETED with zero mutations
+  | 'writes_refused'      // every attempted write was refused by policy
+  | 'writes_failed'       // every attempted write failed
+  | 'no_write_attempted'; // the model never attempted a write
+
+export type TelemetryErrorClass =
+  | 'timeout'
+  | 'transport'
+  | 'rate_limit'
+  | 'server_error'
+  | 'auth'
+  | 'client'
+  | 'engine_protocol'
+  | 'aborted'
+  | 'unknown'
+  | 'empty_response';
+
+const ERROR_CLASSES: ReadonlySet<string> = new Set<TelemetryErrorClass>([
+  'timeout', 'transport', 'rate_limit', 'server_error', 'auth', 'client',
+  'engine_protocol', 'aborted', 'unknown', 'empty_response',
+]);
+
+export type ToolOutcome = 'ok' | 'error' | 'refused';
+
+/** Closed error class for a run error; null when none applies. */
+export function telemetryErrorClass(err: unknown): TelemetryErrorClass | null {
+  if (err === undefined || err === null) return null;
+  if (err instanceof ProviderFailoverError) {
+    return ERROR_CLASSES.has(err.errorClass) ? err.errorClass as TelemetryErrorClass : 'unknown';
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (/empty response|No meaningful response generated/i.test(message)) return 'empty_response';
+  if (classifyError(err) === EXIT_CODES.AUTH_ERROR) return 'auth';
+  return null;
+}
+
+/**
+ * Derive the no-change cause from the terminal resolution and mutating-call
+ * counters. `explicitVerdict` is whether the final answer carried an explicit
+ * VERDICT: NO_CHANGES / COMPLETED marker.
+ */
+export function deriveNoChangeCause(input: {
+  resolution?: string | null;
+  reviewCompleted?: boolean;
+  explicitVerdict?: boolean;
+  mutating: ToolCounts;
+}): NoChangeCause {
+  if (input.resolution === 'not_actionable' || input.resolution === 'blocked') return input.resolution;
+  if (input.reviewCompleted) return 'review_completed';
+  if (input.explicitVerdict) return 'explicit_verdict';
+  if (input.mutating.ok === 0 && input.mutating.refused > 0 && input.mutating.refused >= input.mutating.error) return 'writes_refused';
+  if (input.mutating.ok === 0 && input.mutating.error > 0) return 'writes_failed';
+  return 'no_write_attempted';
+}
+
+export interface TelemetryStep {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  /** true when the provider reported usage; false → chars/4 estimates. */
+  usageReported: boolean;
+  requestBytes: number;
+  modelWaitMs: number;
+  toolCalls: number;
+  failed: boolean;
+}
+
+export interface ToolCounts {
+  ok: number;
+  error: number;
+  refused: number;
+}
+
+export interface TelemetrySummary {
+  schemaVersion: typeof TELEMETRY_SCHEMA_VERSION;
+  engine: { name: 'scc'; version: string | null; revision: string | null };
+  exitCode: number;
+  exitKind: TelemetryExitKind;
+  budgetKind: TelemetryBudgetKind;
+  noChangeCause: NoChangeCause | null;
+  errorClass: TelemetryErrorClass | null;
+  signal: 'SIGINT' | 'SIGTERM' | null;
+  runStarted: boolean;
+  iterations: number;
+  stepCount: number;
+  failedSteps: number;
+  stepsDropped: number;
+  steps: TelemetryStep[];
+  tokens: { prompt: number; completion: number; cached: number };
+  requestBytes: { max: number; p50: number; total: number };
+  timing: { modelWaitMs: number; runMs: number; totalMs: number };
+  tools: { calls: number; ok: number; error: number; refused: number; byTool: Record<string, ToolCounts> };
+  refusedWrites: number;
+  files: { filesWritten: number; rewritesPerFile: Record<string, number> };
+  truncated: boolean;
+}
+
+/** Non-negative safe integer; anything else (NaN, negative, huge) is clamped. */
+function count(n: unknown): number {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(Math.round(n), Number.MAX_SAFE_INTEGER);
+}
+
+/** Saturating addition for running totals. */
+function add(a: number, b: number): number {
+  return Math.min(a + b, Number.MAX_SAFE_INTEGER);
+}
+
+/**
+ * Policy refusals (as opposed to ordinary tool failures). Matched on the
+ * engine's own fixed refusal phrasings; the message itself never leaves
+ * the process.
+ */
+const REFUSAL_PATTERNS: readonly RegExp[] = [
+  /^Permission denied by user\b/,
+  /^Access denied:/,
+  /^Command denied by permissions\.denyCommands\b/,
+  /^Tool call denied:/,
+  / denied\. Git mutations are managed externally\b/,
+  / refused\. Git-mutating commands via run_shell are refused\b/,
+  /\[SANDBOX_VIOLATION\]/,
+  /^Content too large\b/,
+];
+
+export function classifyToolFailure(message: string): Exclude<ToolOutcome, 'ok'> {
+  return REFUSAL_PATTERNS.some((re) => re.test(message)) ? 'refused' : 'error';
+}
+
+export interface ModelCallRecord {
+  promptTokens?: number;
+  completionTokens?: number;
+  cachedTokens?: number;
+  usageReported?: boolean;
+  requestBytes?: number;
+  modelWaitMs?: number;
+  toolCalls?: number;
+  failed?: boolean;
+}
+
+export interface ToolOutcomeRecord {
+  /** Registered tool name, or null when the model named an unknown tool. */
+  tool: string | null;
+  outcome: ToolOutcome;
+  /** The call was classified as a workspace mutation. */
+  mutating: boolean;
+  /**
+   * In-memory identity of the file a successful write_file/edit_file wrote.
+   * Used only to count rewrites; never serialized.
+   */
+  fileKey?: string;
+}
+
+/**
+ * Per-run telemetry collector owned by the Agent. Holds only counts and
+ * durations; the single non-numeric state is the in-memory file-key map
+ * used for the rewrite histogram, which is reduced to counts on snapshot.
+ */
+export class RunTelemetry {
+  private readonly tools = new Map<string, ToolCounts>();
+  private readonly steps: TelemetryStep[] = [];
+  private readonly byteSamples: number[] = [];
+  private readonly writes = new Map<string, number>();
+  private stepCount = 0;
+  private failedSteps = 0;
+  private promptTokens = 0;
+  private completionTokens = 0;
+  private cachedTokens = 0;
+  private modelWaitMs = 0;
+  private maxRequestBytes = 0;
+  private totalRequestBytes = 0;
+  private refusedWrites = 0;
+  private mutatingOk = 0;
+  private mutatingError = 0;
+  private runStartedAt: number | null = null;
+  private runEndedAt: number | null = null;
+
+  noteRunStart(now = Date.now()): void {
+    if (this.runStartedAt === null) this.runStartedAt = now;
+    this.runEndedAt = null;
+  }
+
+  noteRunEnd(now = Date.now()): void {
+    if (this.runStartedAt !== null) this.runEndedAt = now;
+  }
+
+  noteModelCall(rec: ModelCallRecord): void {
+    const step: TelemetryStep = {
+      promptTokens: count(rec.promptTokens),
+      completionTokens: count(rec.completionTokens),
+      cachedTokens: count(rec.cachedTokens),
+      usageReported: rec.usageReported === true,
+      requestBytes: count(rec.requestBytes),
+      modelWaitMs: count(rec.modelWaitMs),
+      toolCalls: count(rec.toolCalls),
+      failed: rec.failed === true,
+    };
+    this.stepCount++;
+    if (step.failed) this.failedSteps++;
+    this.promptTokens = add(this.promptTokens, step.promptTokens);
+    this.completionTokens = add(this.completionTokens, step.completionTokens);
+    this.cachedTokens = add(this.cachedTokens, step.cachedTokens);
+    this.modelWaitMs = add(this.modelWaitMs, step.modelWaitMs);
+    this.totalRequestBytes = add(this.totalRequestBytes, step.requestBytes);
+    this.maxRequestBytes = Math.max(this.maxRequestBytes, step.requestBytes);
+    if (this.byteSamples.length < MAX_BYTE_SAMPLES) this.byteSamples.push(step.requestBytes);
+    if (this.steps.length < TELEMETRY_MAX_STEPS) this.steps.push(step);
+  }
+
+  /** Attach the dispatch count to the most recent step (tool calls happen after the model call). */
+  noteStepToolCalls(n: number): void {
+    const last = this.steps.length === this.stepCount ? this.steps[this.steps.length - 1] : undefined;
+    if (last) last.toolCalls = count(n);
+  }
+
+  noteToolOutcome(rec: ToolOutcomeRecord): void {
+    let name = rec.tool !== null && TOOL_NAME_RE.test(rec.tool) ? rec.tool : UNKNOWN_TOOL;
+    if (!this.tools.has(name) && name !== UNKNOWN_TOOL && this.namedToolCount() >= TELEMETRY_MAX_TOOLS) {
+      name = OTHER_TOOL;
+    }
+    const counts = this.tools.get(name) ?? { ok: 0, error: 0, refused: 0 };
+    counts[rec.outcome]++;
+    this.tools.set(name, counts);
+    if (rec.mutating) {
+      if (rec.outcome === 'refused') this.refusedWrites++;
+      else if (rec.outcome === 'error') this.mutatingError++;
+      else this.mutatingOk++;
+    }
+    if (rec.outcome === 'ok' && rec.fileKey) {
+      this.writes.set(rec.fileKey, (this.writes.get(rec.fileKey) ?? 0) + 1);
+    }
+  }
+
+  private namedToolCount(): number {
+    let n = 0;
+    for (const key of this.tools.keys()) if (key !== UNKNOWN_TOOL && key !== OTHER_TOOL) n++;
+    return n;
+  }
+
+  /** Outcomes of mutating calls — used to derive the no-change cause. */
+  get mutatingOutcomes(): ToolCounts {
+    return { ok: this.mutatingOk, error: this.mutatingError, refused: this.refusedWrites };
+  }
+
+  snapshot(now = Date.now()): TelemetryRunData {
+    const byTool: Record<string, ToolCounts> = {};
+    let ok = 0;
+    let error = 0;
+    let refused = 0;
+    for (const [name, c] of [...this.tools.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      byTool[name] = { ...c };
+      ok = add(ok, c.ok);
+      error = add(error, c.error);
+      refused = add(refused, c.refused);
+    }
+    const rewritesPerFile: Record<string, number> = {};
+    for (const writes of this.writes.values()) {
+      const rewrites = writes - 1;
+      const bucket = rewrites >= 10 ? '10+' : String(rewrites);
+      rewritesPerFile[bucket] = (rewritesPerFile[bucket] ?? 0) + 1;
+    }
+    const sorted = [...this.byteSamples].sort((a, b) => a - b);
+    const p50 = sorted.length === 0 ? 0 : sorted[Math.floor((sorted.length - 1) / 2)];
+    const runMs = this.runStartedAt === null ? 0 : (this.runEndedAt ?? now) - this.runStartedAt;
+    return {
+      runStarted: this.runStartedAt !== null,
+      stepCount: this.stepCount,
+      failedSteps: this.failedSteps,
+      steps: this.steps.map((s) => ({ ...s })),
+      tokens: { prompt: this.promptTokens, completion: this.completionTokens, cached: this.cachedTokens },
+      requestBytes: { max: this.maxRequestBytes, p50, total: this.totalRequestBytes },
+      modelWaitMs: this.modelWaitMs,
+      runMs: count(runMs),
+      tools: { calls: add(add(ok, error), refused), ok, error, refused, byTool },
+      refusedWrites: this.refusedWrites,
+      files: { filesWritten: this.writes.size, rewritesPerFile },
+    };
+  }
+}
+
+/** Numeric run data the collector contributes to a summary. */
+export interface TelemetryRunData {
+  runStarted: boolean;
+  /** Model iterations across all phases (manifest `iterations`). */
+  iterations?: number;
+  stepCount: number;
+  failedSteps: number;
+  steps: TelemetryStep[];
+  tokens: { prompt: number; completion: number; cached: number };
+  requestBytes: { max: number; p50: number; total: number };
+  modelWaitMs: number;
+  runMs: number;
+  tools: TelemetrySummary['tools'];
+  refusedWrites: number;
+  files: TelemetrySummary['files'];
+}
+
+/** Terminal facts the session layer knows; everything optional. */
+export interface TelemetryOutcome {
+  budgetKind?: TelemetryBudgetKind | string | null;
+  noChangeCause?: NoChangeCause | null;
+  errorClass?: string | null;
+  signal?: 'SIGINT' | 'SIGTERM' | null;
+}
+
+/** Exit code → exit kind (docs/exit-codes.md). */
+export function exitKindFor(exitCode: number): TelemetryExitKind {
+  switch (exitCode) {
+    case EXIT_CODES.SUCCESS: return 'success';
+    case EXIT_CODES.NO_CHANGES: return 'no_changes';
+    case EXIT_CODES.NOT_ACTIONABLE: return 'not_actionable';
+    case EXIT_CODES.BUDGET_EXCEEDED: return 'budget_exceeded';
+    case EXIT_CODES.LOOP_ABORT: return 'livelock';
+    case EXIT_CODES.PROVIDER_ERROR: return 'provider_error';
+    case EXIT_CODES.PROVIDER_EXHAUSTED: return 'provider_exhausted';
+    case EXIT_CODES.AUTH_ERROR: return 'auth_error';
+    case 130:
+    case 143: return 'interrupted';
+    default: return 'error';
+  }
+}
+
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,32})?$/;
+const REVISION_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function emptyRunData(): TelemetryRunData {
+  return new RunTelemetry().snapshot();
+}
+
+export interface BuildTelemetryInput {
+  exitCode: number;
+  version: string | null;
+  revision: string | null;
+  run?: TelemetryRunData | null;
+  outcome?: TelemetryOutcome;
+  totalMs: number;
+}
+
+/** Assemble a schema-shaped summary from collector data and the exit code. */
+export function buildTelemetrySummary(input: BuildTelemetryInput): TelemetrySummary {
+  const exitCode = Number.isInteger(input.exitCode) && input.exitCode >= 0 && input.exitCode <= 255 ? input.exitCode : 1;
+  const exitKind = exitKindFor(exitCode);
+  const run = input.run ?? emptyRunData();
+  const outcome = input.outcome ?? {};
+  const budget = outcome.budgetKind;
+  const budgetKind: TelemetryBudgetKind = exitKind === 'budget_exceeded'
+    ? (budget === 'steps' || budget === 'seconds' || budget === 'tokens' ? budget : 'steps')
+    : 'none';
+  const noChangeCause = exitKind === 'no_changes' || exitKind === 'not_actionable'
+    ? outcome.noChangeCause ?? null
+    : null;
+  const errorClass = exitKind !== 'success' && exitKind !== 'no_changes' && exitKind !== 'not_actionable'
+    && exitKind !== 'budget_exceeded' && typeof outcome.errorClass === 'string' && ERROR_CLASSES.has(outcome.errorClass)
+    ? outcome.errorClass as TelemetryErrorClass
+    : null;
+  return {
+    schemaVersion: TELEMETRY_SCHEMA_VERSION,
+    engine: {
+      name: 'scc',
+      version: input.version && SEMVER_RE.test(input.version) ? input.version : null,
+      revision: input.revision && REVISION_RE.test(input.revision) ? input.revision : null,
+    },
+    exitCode,
+    exitKind,
+    budgetKind,
+    noChangeCause,
+    errorClass,
+    signal: exitKind === 'interrupted' ? (outcome.signal ?? (exitCode === 130 ? 'SIGINT' : 'SIGTERM')) : null,
+    runStarted: run.runStarted,
+    iterations: count(run.iterations),
+    stepCount: run.stepCount,
+    failedSteps: run.failedSteps,
+    stepsDropped: Math.max(0, run.stepCount - run.steps.length),
+    steps: run.steps,
+    tokens: run.tokens,
+    requestBytes: run.requestBytes,
+    timing: { modelWaitMs: run.modelWaitMs, runMs: run.runMs, totalMs: count(input.totalMs) },
+    tools: run.tools,
+    refusedWrites: run.refusedWrites,
+    files: run.files,
+    truncated: false,
+  };
+}
+
+/**
+ * Serialize to one JSON line no larger than `maxBytes`. Oversized summaries
+ * shed per-step records first (halving), then the per-tool breakdown; totals
+ * are preserved and `truncated` is set.
+ */
+export function serializeTelemetry(summary: TelemetrySummary, maxBytes = TELEMETRY_MAX_BYTES): string {
+  let current = summary;
+  let line = JSON.stringify(current) + '\n';
+  while (Buffer.byteLength(line) > maxBytes && current.steps.length > 0) {
+    const keep = Math.floor(current.steps.length / 2);
+    current = {
+      ...current,
+      steps: current.steps.slice(0, keep),
+      stepsDropped: current.stepCount - keep,
+      truncated: true,
+    };
+    line = JSON.stringify(current) + '\n';
+  }
+  if (Buffer.byteLength(line) > maxBytes) {
+    current = { ...current, tools: { ...current.tools, byTool: {} }, truncated: true };
+    line = JSON.stringify(current) + '\n';
+  }
+  return line;
+}
+
+/** Package root (the directory holding package.json) for src/ and dist/ layouts. */
+function packageRoot(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+/**
+ * The engine's git commit when it runs from a source checkout (the ai-sdlc
+ * worker builds scc from a detached checkout at the pinned SHA). Returns
+ * null when no repository metadata is available, e.g. an npm install.
+ */
+export function resolveEngineRevision(root = packageRoot()): string | null {
+  try {
+    let gitDir = join(root, '.git');
+    const st = fstatSafe(gitDir);
+    if (st === 'file') {
+      // Worktree / submodule: `.git` is a "gitdir: <path>" pointer file.
+      const pointer = readFileSync(gitDir, 'utf-8').trim();
+      const m = /^gitdir:\s*(.+)$/.exec(pointer);
+      if (!m) return null;
+      gitDir = isAbsolute(m[1]) ? m[1] : resolve(root, m[1]);
+    } else if (st !== 'dir') {
+      return null;
+    }
+    const head = readFileSync(join(gitDir, 'HEAD'), 'utf-8').trim();
+    if (REVISION_RE.test(head)) return head;
+    const ref = /^ref:\s*(refs\/[A-Za-z0-9._/-]+)$/.exec(head)?.[1];
+    if (!ref || ref.includes('..')) return null;
+    const commonDir = (() => {
+      try {
+        const c = readFileSync(join(gitDir, 'commondir'), 'utf-8').trim();
+        return isAbsolute(c) ? c : resolve(gitDir, c);
+      } catch {
+        return gitDir;
+      }
+    })();
+    for (const dir of [gitDir, commonDir]) {
+      try {
+        const sha = readFileSync(join(dir, ref), 'utf-8').trim();
+        if (REVISION_RE.test(sha)) return sha;
+      } catch { /* try packed-refs */ }
+    }
+    const packed = readFileSync(join(commonDir, 'packed-refs'), 'utf-8');
+    for (const line of packed.split('\n')) {
+      const [sha, name] = line.trim().split(' ');
+      if (name === ref && REVISION_RE.test(sha)) return sha;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function fstatSafe(p: string): 'file' | 'dir' | null {
+  try {
+    const fd = openSync(p, 'r');
+    try {
+      const st = fstatSync(fd);
+      return st.isDirectory() ? 'dir' : st.isFile() ? 'file' : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    // Windows cannot open a directory for reading.
+    return (err as NodeJS.ErrnoException)?.code === 'EISDIR' || (err as NodeJS.ErrnoException)?.code === 'EPERM'
+      ? 'dir'
+      : null;
+  }
+}
+
+/** Parse a --telemetry-fd / SC_TELEMETRY_FD value: integers ≥ 3 only (0–2 are stdio). */
+export function parseTelemetryFd(raw: string | undefined): { fd: number | null; problem?: string } {
+  if (raw === undefined) return { fd: null };
+  const text = raw.trim();
+  if (text === '') return { fd: null };
+  if (!/^\d{1,6}$/.test(text)) return { fd: null, problem: 'is not a descriptor number' };
+  const fd = Number(text);
+  if (fd < 3) return { fd: null, problem: 'is a standard stream (descriptors 0-2 are reserved)' };
+  return { fd };
+}
+
+/**
+ * The raw `--telemetry-fd` value from argv, scanned before commander parses
+ * so that usage errors commander itself reports still produce a summary.
+ * Scanning stops at the `--` terminator. Returns undefined when absent.
+ */
+export function telemetryFdFromArgv(argv: readonly string[]): string | undefined {
+  let value: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') break;
+    if (arg === '--telemetry-fd') {
+      value = argv[i + 1] ?? '';
+      i++;
+    } else if (arg.startsWith('--telemetry-fd=')) {
+      value = arg.slice('--telemetry-fd='.length);
+    }
+  }
+  return value;
+}
+
+/**
+ * On Linux, swap the inherited descriptor for a private close-on-exec one
+ * that refers to the same pipe/file (via /proc/self/fd), then close the
+ * inherited number. Children spawned by tools (run_shell, MCP servers) then
+ * neither inherit the launcher's descriptor — they cannot forge telemetry —
+ * nor hold the pipe open past scc's own exit. Any failure keeps the original
+ * descriptor.
+ */
+function privatizeDescriptor(fd: number): number {
+  if (process.platform !== 'linux') return fd;
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFIFO() && !before.isFile()) return fd;
+    const dup = openSync(`/proc/self/fd/${fd}`, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+    const after = fstatSync(dup);
+    if (after.ino !== before.ino || after.dev !== before.dev) {
+      closeSync(dup);
+      return fd;
+    }
+    closeSync(fd);
+    return dup;
+  } catch {
+    return fd;
+  }
+}
+
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Synchronous bounded write; tolerates partial writes and EAGAIN for ~1s. */
+function writeAll(fd: number, data: Buffer): void {
+  let offset = 0;
+  let retries = 0;
+  while (offset < data.length) {
+    try {
+      offset += writeSync(fd, data, offset, data.length - offset);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EAGAIN' && retries++ < 200) {
+        sleepMs(5);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export interface TelemetrySinkOptions {
+  fd: number | null;
+  /** Source label for diagnostics ("--telemetry-fd" or SC_TELEMETRY_FD). */
+  source?: string;
+  version?: string | null;
+  /** Engine revision, or a resolver called only when telemetry is enabled. */
+  revision?: string | null | (() => string | null);
+  stderr?: (line: string) => void;
+  now?: () => number;
+  maxBytes?: number;
+  /** Swap the inherited fd for a private close-on-exec copy (Linux). Default true. */
+  privatize?: boolean;
+}
+
+/**
+ * The once-only writer for a launcher-owned descriptor. The session layer
+ * registers a data source and terminal outcome; `flush(exitCode)` runs from
+ * the process 'exit' event (see installTelemetrySink) so the summary carries
+ * the real exit status on every path.
+ */
+export class TelemetrySink {
+  private fd: number | null;
+  private written = false;
+  private readonly startedAt: number;
+  private readonly now: () => number;
+  private readonly stderr: (line: string) => void;
+  private readonly label: string;
+  private source: (() => TelemetryRunData | null) | null = null;
+  private outcome: TelemetryOutcome = {};
+  private revision: string | null = null;
+
+  constructor(private readonly options: TelemetrySinkOptions) {
+    this.now = options.now ?? Date.now;
+    this.startedAt = this.now();
+    this.stderr = options.stderr ?? ((line) => { try { process.stderr.write(line + '\n'); } catch { /* stderr gone */ } });
+    this.label = options.source ?? '--telemetry-fd';
+    this.fd = options.fd;
+    if (this.fd !== null) {
+      try {
+        fstatSync(this.fd);
+      } catch {
+        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is not open; telemetry skipped`);
+        this.fd = null;
+      }
+    }
+    if (this.fd !== null && options.privatize !== false) {
+      this.fd = privatizeDescriptor(this.fd);
+    }
+    if (this.fd !== null) {
+      try {
+        this.revision = typeof options.revision === 'function' ? options.revision() : options.revision ?? null;
+      } catch {
+        this.revision = null;
+      }
+    }
+  }
+
+  get enabled(): boolean {
+    return this.fd !== null && !this.written;
+  }
+
+  setSource(source: () => TelemetryRunData | null): void {
+    this.source = source;
+  }
+
+  /** Merge terminal facts; null/undefined values never erase earlier ones. */
+  setOutcome(outcome: TelemetryOutcome): void {
+    const next: TelemetryOutcome = { ...this.outcome };
+    for (const [key, value] of Object.entries(outcome) as Array<[keyof TelemetryOutcome, unknown]>) {
+      if (value !== null && value !== undefined) (next as Record<string, unknown>)[key] = value;
+    }
+    this.outcome = next;
+  }
+
+  /** Build the summary for `exitCode` without writing it. */
+  build(exitCode: number): TelemetrySummary {
+    let run: TelemetryRunData | null = null;
+    try {
+      run = this.source?.() ?? null;
+    } catch {
+      run = null;
+    }
+    return buildTelemetrySummary({
+      exitCode,
+      version: this.options.version ?? null,
+      revision: this.revision,
+      run,
+      outcome: this.outcome,
+      totalMs: this.now() - this.startedAt,
+    });
+  }
+
+  /** Write the summary once. Returns true when bytes reached the descriptor. */
+  flush(exitCode: number): boolean {
+    if (this.fd === null || this.written) return false;
+    this.written = true;
+    const fd = this.fd;
+    try {
+      const line = serializeTelemetry(this.build(exitCode), this.options.maxBytes ?? TELEMETRY_MAX_BYTES);
+      writeAll(fd, Buffer.from(line, 'utf-8'));
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code ?? 'error';
+      this.stderr(`scc: telemetry write to descriptor ${fd} failed (${code}); telemetry skipped`);
+      return false;
+    }
+  }
+}
+
+let activeSink: TelemetrySink | null = null;
+
+/** The process-wide sink installed by the CLI, if any. */
+export function getTelemetrySink(): TelemetrySink | null {
+  return activeSink;
+}
+
+/**
+ * Resolve the descriptor (flag wins over SC_TELEMETRY_FD), create the sink
+ * and flush it from the process 'exit' event. A missing/invalid descriptor
+ * is a stderr note, never an error. Returns null when telemetry is off.
+ */
+export function installTelemetrySink(
+  flag: string | undefined,
+  env: NodeJS.ProcessEnv,
+  options: Omit<TelemetrySinkOptions, 'fd' | 'source'> = {},
+): TelemetrySink | null {
+  const fromFlag = flag !== undefined;
+  const raw = fromFlag ? flag : env[TELEMETRY_FD_ENV];
+  const source = fromFlag ? '--telemetry-fd' : TELEMETRY_FD_ENV;
+  const parsed = parseTelemetryFd(raw);
+  const stderr = options.stderr ?? ((line: string) => { try { process.stderr.write(line + '\n'); } catch { /* stderr gone */ } });
+  if (parsed.problem) {
+    stderr(`scc: ${source} value ${parsed.problem}; telemetry skipped`);
+    return null;
+  }
+  if (parsed.fd === null) return null;
+  const sink = new TelemetrySink({ ...options, stderr, fd: parsed.fd, source });
+  if (!sink.enabled) return null;
+  activeSink = sink;
+  process.once('exit', (code) => {
+    sink.flush(typeof code === 'number' ? code : Number(process.exitCode ?? 0));
+  });
+  return sink;
+}
+
+/** Test hook: forget the process-wide sink. */
+export function resetTelemetrySinkForTests(): void {
+  activeSink = null;
+}

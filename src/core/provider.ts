@@ -152,6 +152,7 @@ export class OpenAICompatibleProvider {
   private candidateCursor = 0;
   private lastUsed?: FailoverCandidate;
   private lastAttempts: CandidateAttempt[] = [];
+  private _lastRequestBytes = 0;
 
   constructor(private config: ModelConfig) {
     this.chain = [primaryCandidate(config)];
@@ -186,6 +187,11 @@ export class OpenAICompatibleProvider {
     return this.lastUsed?.id ?? null;
   }
 
+  /** UTF-8 size of the most recent request body sent (#640 telemetry). */
+  get lastRequestBytes(): number {
+    return this._lastRequestBytes;
+  }
+
   /** Failed-attempt records of the most recent call (for the run manifest). */
   get failoverAttempts(): CandidateAttempt[] {
     return this.lastAttempts;
@@ -197,6 +203,7 @@ export class OpenAICompatibleProvider {
   ): Promise<ChatCompletionResponse> {
     const attempts: CandidateAttempt[] = [];
     this.lastAttempts = attempts;
+    this._lastRequestBytes = 0;
     const startIdx = Math.min(this.candidateCursor, this.chain.length - 1);
     let lastError: unknown;
 
@@ -365,12 +372,14 @@ export class OpenAICompatibleProvider {
       verboseApiRequest(url, body);
 
       const requestStart = Date.now();
+      const payload = JSON.stringify(body);
+      this._lastRequestBytes = Buffer.byteLength(payload, 'utf8');
       let response: Response;
       try {
         response = await fetch(url, {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: payload,
           signal: abortController.signal,
         });
       } finally {
