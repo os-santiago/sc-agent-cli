@@ -25,6 +25,7 @@
 //     next PR that touches the workflow.
 
 import { test } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -134,4 +135,53 @@ test('security-scan: secret-scan checkout keeps fetch-depth: 0', () => {
     /fetch-depth:\s*0/,
     'secret-scan checkout needs fetch-depth: 0 — push ranges and full-history scans require the full clone'
   );
+});
+
+// ---------------------------------------------------------------------------
+// Tracking/telemetry rule (malware-scan job). Policy (SECURITY.md "Tracking &
+// Telemetry"): telemetry or tracking that sends data off the machine is
+// prohibited; a content-free local run summary written to a descriptor the
+// launcher provides (`--telemetry-fd`, #643) is not egress and is allowed.
+// The fixtures (test/fixtures/security-scan/*.txt) run the workflow's own TRACKING_RE through the real
+// `grep -E` (the job's engine), so a rule edit that stops catching egress —
+// or starts flagging local summaries — fails here before it reaches CI.
+
+
+function trackingPattern(yaml: string): string {
+  const m = /^\s+TRACKING_RE='([^'\n]+)'\s*$/m.exec(yaml);
+  assert.ok(m, "security-scan.yml malware-scan must define TRACKING_RE='…' (single-quoted ERE)");
+  assert.match(yaml, /if scan_grep "\$TRACKING_RE"; then\s+echo "⚠️  WARNING: Potential tracking code detected"\s+exit 1/,
+    'TRACKING_RE must still fail the job');
+  return m[1];
+}
+
+const grepAvailable = spawnSync('grep', ['--version'], { encoding: 'utf-8' }).status === 0;
+
+function grepMatches(pattern: string, line: string): boolean {
+  const r = spawnSync('grep', ['-E', pattern], { input: `${line}\n`, encoding: 'utf-8' });
+  assert.ok(r.status === 0 || r.status === 1, `grep -E failed (status ${r.status}): ${r.stderr}`);
+  return r.status === 0;
+}
+
+const FIXTURE_DIR = path.resolve(SRC_DIR, '..', 'test', 'fixtures', 'security-scan');
+
+/** Sample lines from a fixture file (blank and '#' lines skipped). */
+function fixtureLines(name: string): string[] {
+  const lines = readFileSync(path.join(FIXTURE_DIR, name), 'utf-8')
+    .split(/\r?\n/)
+    .filter((l) => l.trim() !== '' && !l.startsWith('#'));
+  assert.ok(lines.length >= 10, `${name} must hold at least 10 samples`);
+  return lines;
+}
+
+test.skipIf(!grepAvailable)('security-scan: tracking rule flags every data-egress fixture', () => {
+  const pattern = trackingPattern(workflow());
+  const missed = fixtureLines('tracking-egress.txt').filter((line) => !grepMatches(pattern, line));
+  assert.deepEqual(missed, [], 'egress lines the tracking rule no longer catches');
+});
+
+test.skipIf(!grepAvailable)('security-scan: tracking rule allows a local launcher-fd run summary', () => {
+  const pattern = trackingPattern(workflow());
+  const flagged = fixtureLines('tracking-local.txt').filter((line) => grepMatches(pattern, line));
+  assert.deepEqual(flagged, [], 'local (non-egress) lines the tracking rule wrongly flags');
 });

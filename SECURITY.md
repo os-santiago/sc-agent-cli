@@ -14,7 +14,7 @@ Runs on: Push to main, Pull Requests, Daily at 2 AM UTC
 - ✅ **Dependency Vulnerability Scan** - npm audit for vulnerable packages
 - ✅ **CodeQL Analysis** - Advanced security pattern detection
 - ✅ **Malware & Backdoor Detection** - Custom pattern matching for:
-  - Tracking/telemetry code
+  - Tracking/telemetry that sends data off the machine (analytics SDKs, beacons, telemetry next to network calls, telemetry endpoints)
   - Data exfiltration attempts
   - Base64 obfuscation
   - eval() usage
@@ -56,6 +56,23 @@ Runs on: All Pull Requests
 - No phone-home
 - No usage tracking
 - No crash reporting without consent
+- No telemetry that leaves the machine: no network calls carrying usage or
+  run data, no analytics or tracking SDKs, no telemetry endpoints, collectors
+  or hostnames
+
+**Allowed:** a content-free run summary that scc writes locally to a file
+descriptor the invoking process opened and passes in (`--telemetry-fd` /
+`SC_TELEMETRY_FD`, #640). scc itself makes no network call for it. It is off
+unless the caller asks for it, contains only counts, durations and closed
+enums (no paths, contents, prompts or secrets), and goes only where the
+caller directs it. It is in the same category as `--summary-file`.
+
+The `Malware & Backdoor Detection` rule enforces exactly this boundary. It
+flags analytics and tracking SDKs and beacons, the word *telemetry* on the
+same line as a network egress primitive (`fetch`, an http(s) URL or module,
+`axios`, `net.`, `dgram`, `XMLHttpRequest`, `WebSocket`, `undici`,
+`.connect(`), and telemetry endpoint, collector, host, URL or DSN settings.
+Positive and negative fixtures live in `src/security-scan-workflow.test.ts`.
 
 ### 🛡️ Data Exfiltration
 - No unauthorized network requests
@@ -132,7 +149,7 @@ If you discover a security vulnerability, please report it via:
 - Disable security features
 - Add external dependencies without review
 - Bypass permission checks
-- Add tracking/telemetry code
+- Add tracking or telemetry that sends data off the machine
 
 ---
 

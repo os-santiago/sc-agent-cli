@@ -105,10 +105,21 @@ jobs:
           echo "Scan scope: ${SCOPE_DESC}"
           scan_grep() { echo "${SCAN_INPUT}" | grep -n -E "$1"; }
 
-          # Check for tracking/telemetry code. Concrete telemetry/beacon
-          # indicators only — bare `track` matched `token-tracker`,
-          # `untracked` and `track()` socket bookkeeping.
-          if scan_grep "(analytics|telemetry|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry)"; then
+          # Check for tracking/telemetry that sends data off the machine
+          # (SECURITY.md "Tracking & Telemetry"). Concrete indicators only —
+          # bare `track` matched `token-tracker`, `untracked` and `track()`
+          # socket bookkeeping. Three alternatives, matched per line:
+          #   1. analytics/tracking SDKs and beacons — always egress;
+          #   2. the word telemetry on the same line as a network egress
+          #      primitive (fetch, http(s) URL or module, axios, net./dgram,
+          #      XMLHttpRequest, WebSocket, undici, socket connect);
+          #   3. a telemetry endpoint/collector/host/URL/DSN setting.
+          # A content-free local run summary written to a descriptor the
+          # launcher provides (`--telemetry-fd`, #643) has no egress and is
+          # allowed. Positive/negative fixtures: test/fixtures/security-scan/*.txt,
+          # run through grep -E by src/security-scan-workflow.test.ts.
+          TRACKING_RE='(analytics|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry|@opentelemetry/exporter|[Oo][Tt][Ll][Pp][A-Za-z]*Exporter)|([Tt]elemetry|TELEMETRY).*(\bfetch\b|https?://|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|net|dgram|tls)|XMLHttpRequest|WebSocket|\bundici\b|\.connect\()|(\bfetch\b|https?://|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|net|dgram|tls)|XMLHttpRequest|WebSocket|\bundici\b|\.connect\().*([Tt]elemetry|TELEMETRY)|([Tt]elemetry|TELEMETRY)_?([Ee]ndpoint|ENDPOINT|[Cc]ollector|COLLECTOR|[Ii]ngest|INGEST|[Hh]ost|HOST|[Uu]rl|URL|[Dd]sn|DSN)'
+          if scan_grep "$TRACKING_RE"; then
             echo "⚠️  WARNING: Potential tracking code detected"
             exit 1
           fi
