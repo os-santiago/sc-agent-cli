@@ -404,6 +404,36 @@ On exhaustion the run emits `SC_BUDGET_EXCEEDED tokens` and exits with code **22
 
 ---
 
+### SC_TELEMETRY_FD
+
+Descriptor number on which a launcher wants the content-free **run summary v2** (#640). Equivalent of `--telemetry-fd <n>`; the flag wins when both are set. On every exit path scc writes exactly one JSON line to that descriptor, validated by [`schemas/run-telemetry.v2.schema.json`](../schemas/run-telemetry.v2.schema.json): exit kind and budget kind, no-change cause, per-tool ok/error/refused counts, refused writes, per-step prompt/completion tokens and request bytes, model-wait vs total time, files written and a rewrites-per-file histogram, and the engine version/revision. It never carries paths, arguments, file contents, prompts, model text, environment values or secrets, and the line is at most 32 KiB.
+
+The descriptor belongs to the launcher and must really be inherited from it. Each of these is reported once on stderr and telemetry is skipped; the run and its exit code are unaffected:
+
+- a value that is not a number;
+- a value naming a standard stream (`0`–`2`);
+- a descriptor that is not open;
+- a descriptor that is the config file (`SC_CONFIG_PATH` names `/proc/self/fd/<n>` or `/dev/fd/<n>`, or the same file). Never pass the same descriptor for both;
+- on Linux, a runtime-internal descriptor that a number the launcher did not pass can name: an anonymous inode (epoll, eventfd), the read end of a pipe, or a pipe whose read end scc itself holds. Another write end of the launcher's pipe (for example `--telemetry-fd 3 3>&1`) is fine.
+
+On other platforms scc cannot tell an inherited pipe from a runtime-internal one, so pass only a number you opened.
+
+On Linux scc opens, at startup, a private non-blocking, close-on-exec copy of an inherited pipe or file, and writes through it. The inherited number itself is never closed. A pipe copy cannot block exit. A read-only descriptor is never made writable. A pipe that cannot be reopened non-blocking is skipped with a stderr note. Sockets (for example a Node launcher's `stdio: 'pipe'`, which is a socketpair) and descriptors on other platforms keep their own flags, so the write can block until the launcher reads: read concurrently, as the consumer contract requires.
+
+**This is not a security boundary:** code running as the same uid in the sandbox can still read, replace, append to or hold the descriptor through `/proc`. The line is an unauthenticated self-report for evaluation only. Consumers must follow the [consumer contract](non-interactive-mode.md#consumer-contract) and never use it for gating. With `--devcontainer`, the host process writes no summary when the run is delegated into the container.
+
+**Default:** unset (no telemetry)
+
+```bash
+# The launcher keeps the read end; scc writes one line on fd 5 at exit.
+# (Keep it apart from any descriptor used for the config.)
+SC_TELEMETRY_FD=5 scc chat -yq --prompt-file task.md 5>telemetry.jsonl
+```
+
+See [non-interactive mode — Run summary v2](non-interactive-mode.md#run-summary-v2-telemetry-fd).
+
+---
+
 ### SC_HUD
 
 Forces the interactive status bar (HUD) on or off — wins over `settings.hud` in config.

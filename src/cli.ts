@@ -19,6 +19,7 @@ import { classifyError } from './utils/exit-codes.js';
 import { isAgentRole, AGENT_ROLES } from './core/roles.js';
 import type { AgentRole } from './core/roles.js';
 import type { DevcontainerRunInfo } from './core/devcontainer.js';
+import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv, commanderValueOptions, getTelemetrySink, telemetryErrorClass } from './utils/telemetry.js';
 
 const require = createRequire(import.meta.url);
 const { version: packageVersion } = require('../package.json') as { version: string };
@@ -51,6 +52,7 @@ program
   .option('--summary-file <path>', 'Write the JSON run manifest to this file on exit (headless mode)')
   .option('--output-file <path>', 'Alias of --summary-file (headless mode)')
   .option('--output-format <format>', 'Batch stdout format: "text" (default) or "json" (manifest only)')
+  .option('--telemetry-fd <n>', 'Write the content-free run summary v2 (JSON line) to this launcher-owned descriptor on exit (env: SC_TELEMETRY_FD)')
   .option('--max-steps <n>', 'Stop gracefully after N tool executions (env: SC_MAX_STEPS)')
   .option('--max-seconds <n>', 'Stop gracefully after N seconds of wall-clock time (env: SC_MAX_SECONDS)')
   .option('--max-total-tokens <n>', 'Stop gracefully when estimated session tokens exceed N (env: SC_MAX_TOTAL_TOKENS)')
@@ -89,6 +91,10 @@ program
           });
           if (outcome.executed) {
             // The in-container run owns the manifest/exit contract — propagate.
+            // #640: the host did no agent work and the launcher's descriptor
+            // does not reach the container, so the host writes no summary;
+            // a consumer records telemetry as unavailable.
+            getTelemetrySink()?.discard('the run was delegated to a devcontainer');
             process.exit(outcome.exitCode);
           } else {
             devcontainerRun = outcome.runInfo;
@@ -328,6 +334,7 @@ program
       // natural early exit; the ref'd timer forces termination (MCP children
       // can otherwise hold the event loop open).
       const exitCode = classifyError(err);
+      getTelemetrySink()?.setOutcome({ errorClass: telemetryErrorClass(err) });
       process.exitCode = exitCode;
       setTimeout(() => process.exit(exitCode), 50);
     }
@@ -459,5 +466,18 @@ program
   .action(async (targetPath, options) => {
     await probeCommand(targetPath, options);
   });
+
+// #640 run summary v2 on a launcher-owned descriptor. Installed after the
+// commands are defined (so the argv pre-scan knows which options take a
+// value) and before argument parsing, so every exit, including usage errors
+// commander reports, writes exactly one content-free summary from the
+// process 'exit' event. An unusable descriptor is a stderr note, never a
+// failure.
+const allCommands = (cmd: Command): Command[] => [cmd, ...cmd.commands.flatMap(allCommands)];
+installTelemetrySink(telemetryFdFromArgv(process.argv.slice(2), commanderValueOptions(allCommands(program))), process.env, {
+  version: packageVersion,
+  configPath: process.env.SC_CONFIG_PATH,
+  revision: () => resolveEngineRevision(),
+});
 
 program.parse();

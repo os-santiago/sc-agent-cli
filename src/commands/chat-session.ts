@@ -21,6 +21,7 @@ import { writeFileSecureSync } from '../utils/secure-fs.js';
 import { buildRunManifest, emitRunManifest, type RunExitReason } from '../utils/run-manifest.js';
 import { detectSessionResolution } from '../utils/resolution-detector.js';
 import { EXIT_CODES } from '../utils/exit-codes.js';
+import { RunTelemetry, deriveNoChangeCause, getTelemetrySink, telemetryErrorClass } from '../utils/telemetry.js';
 import { registerConfigSecrets } from '../utils/secret-redaction.js';
 import { writeSessionTrace, writeSessionStatus } from '../utils/session-trace.js';
 import { resolveRolePipeline, resolveMaxRoleFixes, runRolePipeline } from '../core/roles.js';
@@ -35,6 +36,9 @@ import {
 } from './session/index.js';
 
   export async function startChatSession(options: AgentOptions): Promise<void> {
+  // #640: one telemetry collector for the whole session, shared by every
+  // Agent the session builds (they all spread `options`).
+  options = { ...options, telemetry: options.telemetry ?? new RunTelemetry() };
   let agent = new Agent(options);
   let history: Message[] = [];
   const historyCheckpoints: Message[][] = [];
@@ -277,6 +281,27 @@ import {
   let reviewDecision: ReviewerDecision | null = null;
   let reviewFixRounds = 0;
 
+  // #640 run summary v2: the launcher-owned telemetry sink (installed by the
+  // CLI) reads the current agent's counters when the process exits. The
+  // closure reads `agent` at flush time, so a /model swap is covered.
+  const telemetry = getTelemetrySink();
+  telemetry?.setSource(() => ({ ...agent.telemetry.snapshot(), iterations: agent.getStats().totalIterations }));
+  const VERDICT_NO_CHANGES_RE = /(?:\[|\b)(?:VERDICT|RESOLUTION)\s*:\s*(?:NO_CHANGES|COMPLETED)\b/i;
+  const noteNoChangeCause = (resolution?: string | null) => {
+    if (!telemetry) return;
+    const last = [...history].reverse().find(
+      m => m.role === 'assistant' && typeof m.content === 'string' && m.content.trim().length > 0,
+    );
+    telemetry.setOutcome({
+      noChangeCause: deriveNoChangeCause({
+        resolution,
+        reviewCompleted: reviewDecision?.explicit === true && agent.getPhases().at(-1)?.role === 'reviewer',
+        explicitVerdict: typeof last?.content === 'string' && VERDICT_NO_CHANGES_RE.test(last.content),
+        mutating: agent.telemetry.mutatingOutcomes,
+      }),
+    });
+  };
+
   // Engine-owned artifacts (--summary-file/--output-file/--audit-log) can be
   // written inside the worktree. They are session artifacts, not real repo
   // diffs — exclude them from the manifest's files_changed (#464).
@@ -364,6 +389,7 @@ import {
   // the unref'd timer is a fallback if the callback never fires.
   const exitOnSignal = (signal: 'SIGINT' | 'SIGTERM', code: number) => {
     process.exitCode = code;
+    telemetry?.setOutcome({ signal });
     try {
       emitUsageSummary('interrupted', `Interrupted by ${signal}`, () => process.exit(code));
     } catch { /* stdout may already be gone — exit non-zero regardless */ }
@@ -499,6 +525,7 @@ import {
       const errorMsg = agentError instanceof Error ? agentError.message : String(agentError);
       saveSessionStatus('error', errorMsg, history);
       verboseError(`Agent run failed: ${errorMsg}`);
+      telemetry?.setOutcome({ errorClass: telemetryErrorClass(agentError) });
       emitUsageSummary('error', errorMsg);
       throw agentError;
     }
@@ -521,6 +548,7 @@ import {
       saveSessionStatus('no_changes', undefined, history);
       const noMeaningfulMsg = 'No meaningful response generated. The model may not support this prompt length or format.';
       verboseError(noMeaningfulMsg);
+      telemetry?.setOutcome({ errorClass: 'empty_response' });
       emitUsageSummary('no_changes', noMeaningfulMsg);
       throw new Error(noMeaningfulMsg);
     }
@@ -532,6 +560,7 @@ import {
     if (budgetExceeded) {
       saveSessionStatus('budget_exceeded', `budget:${budgetExceeded}`, history);
       markerOut(`SC_BUDGET_EXCEEDED ${budgetExceeded}`);
+      telemetry?.setOutcome({ budgetKind: budgetExceeded });
       process.exitCode = EXIT_CODES.BUDGET_EXCEEDED;
       emitUsageSummary('budget_exceeded', `budget exceeded (${budgetExceeded})`);
       return;
@@ -549,12 +578,14 @@ import {
       if (resolution && (resolution.resolution === 'not_actionable' || resolution.resolution === 'blocked')) {
         saveSessionStatus(resolution.resolution, resolution.resolution_reason, history);
         markerOut(resolution.stdout_marker ?? `SCC_${resolution.resolution === 'blocked' ? 'BLOCKED' : 'NOT_ACTIONABLE'}`);
+        noteNoChangeCause(resolution.resolution);
         process.exitCode = EXIT_CODES.NOT_ACTIONABLE;
         emitUsageSummary('no_changes');
         return;
       }
       saveSessionStatus('no_changes', undefined, history);
       markerOut('SCC_NO_CHANGES');
+      noteNoChangeCause(resolution?.resolution);
       process.exitCode = EXIT_CODES.NO_CHANGES;
       emitUsageSummary('no_changes');
       return;

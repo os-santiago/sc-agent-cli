@@ -66,6 +66,7 @@ import {
 } from './agent/guards.js';
 import { maybeAutoSaveCheckpoint } from './agent/checkpointing.js';
 import { classifyRunOutcome, summarizeRunOutcome } from './agent/run-outcome.js';
+import { RunTelemetry } from '../utils/telemetry.js';
 
 // Back-compat surface: these used to live in this file and are imported
 // elsewhere (tests, embedders) — re-export so `import from './agent.js'`
@@ -108,9 +109,12 @@ export class Agent {
   private _finalMessage: { redacted: string; sha256: string } | null = null;
   private sandbox?: SandboxRuntime;
   private _contextBudgetReport: ContextBudgetReport | null = null;
+  /** #640 content-free run telemetry (counts and durations only). */
+  public readonly telemetry: RunTelemetry;
 
   constructor(private options: AgentOptions) {
     this.callbacks = options.callbacks;
+    this.telemetry = options.telemetry ?? new RunTelemetry();
     this.events = new AgentEvents(this.callbacks, options.quiet);
     // #472: register the run's credentials for exact-match masking before
     // any tool output or persistence write can carry them.
@@ -299,9 +303,11 @@ export class Agent {
     // chain is restored even when the phase throws.
     const roleRes = phase?.routing ?? null;
     if (roleRes) this.beginPhase(roleRes);
+    this.telemetry.noteRunStart();
     try {
       return await this.runLoop(userMessage, history, signal, phase);
     } finally {
+      this.telemetry.noteRunEnd();
       if (roleRes) this.endPhase();
     }
   }
@@ -454,6 +460,7 @@ export class Agent {
       }
       this.auditRun.llmRequest(iterations, this._phaseModel ?? this.options.config.model.model, messages.length, reqEstTokens);
       const llmStartTime = Date.now();
+      this.telemetry.noteModelCallStart({ promptTokens: reqEstTokens, startedAt: llmStartTime });
 
       // Show thinking indicator on first iteration
       if (iterations === 1 && !this.options.quiet) {
@@ -484,6 +491,12 @@ export class Agent {
         this.provider.setLastCallWasError(false);
       } catch (err) {
         this.provider.setLastCallWasError(true);
+        this.telemetry.noteModelCall({
+          promptTokens: reqEstTokens,
+          requestBytes: this.provider.lastRequestBytes,
+          modelWaitMs: Date.now() - llmStartTime,
+          failed: true,
+        });
         this.auditRun.llmResponseError(iterations, this._phaseModel ?? this.options.config.model.model, Date.now() - llmStartTime, err);
         throw err;
       }
@@ -519,6 +532,19 @@ export class Agent {
         if (typeof cached === 'number' && cached > 0) {
           this.tokenTracker.addCached(cached);
         }
+      }
+      {
+        const promptTok = response.usage?.prompt_tokens;
+        const cachedTok = response.usage?.prompt_tokens_details?.cached_tokens;
+        this.telemetry.noteModelCall({
+          promptTokens: typeof promptTok === 'number' ? promptTok : reqEstTokens,
+          completionTokens: resEstTokens,
+          cachedTokens: typeof cachedTok === 'number' ? cachedTok : 0,
+          usageReported: typeof promptTok === 'number' && typeof response.usage?.completion_tokens === 'number',
+          requestBytes: this.provider.lastRequestBytes,
+          modelWaitMs: Date.now() - llmStartTime,
+          toolCalls: response.tool_calls?.length ?? 0,
+        });
       }
       this.phaseTracker.noteServed(this.provider.providerUsed);
       this.auditRun.llmResponseOk(
@@ -627,6 +653,7 @@ export class Agent {
           const recovered = recoverEmbeddedToolCalls(response.content);
           if (recovered.length > 0) {
             response.tool_calls = recovered;
+            this.telemetry.noteStepToolCalls(recovered.length);
             assistantMessage.tool_calls = recovered.map(historyToolCall);
             if (!this.options.quiet) {
               this.log(chalk.yellow(`\n  │ ♻️  Recovered ${recovered.length} tool call(s) from markup in content`));
@@ -657,7 +684,12 @@ export class Agent {
         // Refuse an oversized reviewer batch as a whole before any dispatch.
         if (boundedReviewer && this.options.maxSteps
           && response.tool_calls.length > this.options.maxSteps - this._toolRunCount) {
-          budgetExceeded = this._budgetExceeded = 'steps';
+          // Time and tokens take precedence here too: the model call that
+          // produced this batch may itself have exhausted them.
+          budgetExceeded = this._budgetExceeded =
+            this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000 ? 'seconds'
+            : this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens ? 'tokens'
+            : 'steps';
           break;
         }
         consecutiveNoToolResponses = 0;
@@ -693,6 +725,7 @@ export class Agent {
             this._toolRunCount++;
             this._toolCallCounts.set(toolName, (this._toolCallCounts.get(toolName) || 0) + 1);
           },
+          onToolOutcome: (record) => this.telemetry.noteToolOutcome(record),
         };
         const toolResults = await executeToolCalls(execDeps, response.tool_calls);
 

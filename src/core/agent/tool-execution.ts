@@ -1,12 +1,15 @@
 import chalk from 'chalk';
+import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import type { ToolCall } from '../types.js';
 import { getToolByName } from '../../tools/registry.js';
 import type { ToolContext } from '../../tools/tool.js';
-import { isMutatingToolCall } from '../../utils/mutation-detector.js';
+import { isMutatingToolCall, isWorkspaceMutatingToolCall } from '../../utils/mutation-detector.js';
 import { enhanceError, formatEnhancedError } from '../../utils/error-enhancer.js';
 import { redactSecrets, redactDeep } from '../../utils/secret-redaction.js';
 import { verboseToolCall } from '../../utils/verbose-logger.js';
 import type { RunAudit } from './audit.js';
+import { classifyToolFailure, type ToolOutcomeRecord } from '../../utils/telemetry.js';
 
 /** Record of one dispatched tool call — feeds self-heal/zero-mutation guards and the run summary. */
 export interface ToolUseRecord {
@@ -47,6 +50,28 @@ export interface ToolExecutionDeps {
   emitToolError: (name: string, error: string) => void;
   /** Increment the run's tool counters (total + per-name). */
   onToolRun: (toolName: string) => void;
+  /**
+   * #640 content-free telemetry: one call per dispatched tool with its
+   * outcome. `tool` is null for names that are not registered (the model
+   * chose them), and `fileKey` is an in-memory identity used only to count
+   * rewrites of the same file.
+   */
+  onToolOutcome?: (record: ToolOutcomeRecord) => void;
+}
+
+/** Tools whose successful call writes exactly the file named by `args.path`. */
+const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file']);
+
+function fileKeyFor(deps: ToolExecutionDeps, toolName: string, args: Record<string, unknown>): string | undefined {
+  if (!FILE_WRITE_TOOLS.has(toolName) || typeof args.path !== 'string' || args.path.length === 0) return undefined;
+  const resolved = path.resolve(deps.toolContext.workspaceRoot, args.path);
+  // The write succeeded, so the target exists: use its canonical identity so
+  // a symlink alias and its target count as one file (as resolveSafePath does).
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 /** Execute a single tool call; failures return an error tool-result instead of throwing (#406). */
@@ -59,6 +84,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     if (!deps.isMultiple) deps.log(chalk.gray(`  │ ${chalk.red('✗')} Unknown tool: ${toolName}`));
     deps.emitToolError(toolName, 'Unknown tool');
     deps.toolsUsed.push({name: toolName, success: false, error: 'Unknown tool'});
+    deps.onToolOutcome?.({ tool: null, outcome: 'error', mutating: false });
     return {
       role: 'tool' as const,
       content: `Error: Unknown tool ${toolName}`,
@@ -79,6 +105,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     deps.log(chalk.gray(`  │ ${chalk.red('✗')} ${toolName}: ${parseError}`));
     deps.audit.toolArgsParseError(toolName, parseError);
     deps.toolsUsed.push({name: toolName, success: false, error: redactSecrets(parseError)});
+    deps.onToolOutcome?.({ tool: toolName, outcome: 'error', mutating: isWorkspaceMutatingToolCall(toolName, undefined) });
     return {
       role: 'tool' as const,
       content: `Error: ${parseError}`,
@@ -96,6 +123,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     deps.log(chalk.gray(`  │ ${chalk.red('✗')} ${denied}`));
     deps.audit.toolDenied(deps.iteration, toolName, denied);
     deps.toolsUsed.push({name: toolName, success: false, error: redactSecrets(denied), args});
+    deps.onToolOutcome?.({ tool: toolName, outcome: 'refused', mutating: isWorkspaceMutatingToolCall(toolName, args) });
     return {
       role: 'tool' as const,
       content: `Error: ${denied}`,
@@ -128,6 +156,12 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     }
 
     deps.toolsUsed.push({name: toolName, success: true, args});
+    deps.onToolOutcome?.({
+      tool: toolName,
+      outcome: 'ok',
+      mutating: isWorkspaceMutatingToolCall(toolName, args),
+      fileKey: fileKeyFor(deps, toolName, args),
+    });
     return {
       role: 'tool' as const,
       content: result,
@@ -144,6 +178,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
 
     deps.log(chalk.gray(`  │ ${errorIcon} ${toolName} failed: ${errorMsg}`));
     deps.toolsUsed.push({name: toolName, success: false, error: redactSecrets(errorMsg), args});
+    deps.onToolOutcome?.({ tool: toolName, outcome: classifyToolFailure(errorMsg), mutating: isWorkspaceMutatingToolCall(toolName, args) });
 
     // Enrich error with contextual analysis so the LLM can respond intelligently
     const enhanced = enhanceError(toolName, errorMsg, deps.shellType);
