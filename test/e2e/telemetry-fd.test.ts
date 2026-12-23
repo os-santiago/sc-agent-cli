@@ -645,8 +645,9 @@ describe('--telemetry-fd: descriptors the launcher did not mean (review round 3)
     cleanups.push(() => rmSync(confDir, { recursive: true, force: true }));
     const confPath = join(confDir, 'config.json');
     const config = `${JSON.stringify({ model: { ...project.model, model: 'config-on-fd-3' } })}\n`;
-    await writeFile(confPath, config, { mode: 0o600 });
-    const confFd = openSync(confPath, 'r+');
+    // One open creates and fills the file; the path is not reopened.
+    const confFd = openSync(confPath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+    writeSync(confFd, config);
     cleanups.push(() => { try { closeSync(confFd); } catch { /* closed */ } });
     const r = await new Promise<FdRun>((resolvePromise, reject) => {
       const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md'], {
