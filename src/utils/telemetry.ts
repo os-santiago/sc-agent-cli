@@ -19,7 +19,7 @@
 //   * never fatal: an unusable descriptor is reported once on stderr and
 //     telemetry is skipped — the run and its exit code are unaffected.
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES, classifyError } from './exit-codes.js';
@@ -594,29 +594,104 @@ function linuxAccessMode(fd: number): 'read' | 'write' | 'readwrite' | null {
   }
 }
 
+/** Targets of every descriptor this process holds, from /proc/self/fd (Linux), or null. */
+function linuxDescriptorTargets(): Map<number, string> | null {
+  try {
+    const targets = new Map<number, string>();
+    for (const name of readdirSync('/proc/self/fd')) {
+      try {
+        targets.set(Number(name), readlinkSync(`/proc/self/fd/${name}`));
+      } catch { /* closed while listing */ }
+    }
+    return targets;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * On Linux, swap the inherited descriptor for a private copy that refers to
- * the same pipe/file (reopened via /proc/self/fd), then close the inherited
- * number.
+ * Why `fd` must not be used for telemetry, or null when it may be. It runs
+ * before anything is written or reopened.
+ *
+ * - **Config collision.** The descriptor is the config file: SC_CONFIG_PATH
+ *   names `/proc/self/fd/<fd>` or `/dev/fd/<fd>`, or resolves to the same
+ *   device and inode. Writing the summary there would corrupt the config.
+ * - **Not inherited (Linux).** A number the launcher did not pass can name
+ *   one of the runtime's own descriptors, and writing there can crash the
+ *   process. The runtime's descriptors are anonymous inodes (epoll,
+ *   io_uring, eventfd) and pipes whose other end this process also holds.
+ *   Both are refused. A launcher pipe has its read end in the launcher, not
+ *   here. Pipes, regular files and memfds, sockets and character devices are
+ *   accepted.
+ *
+ * On other platforms scc cannot tell an inherited pipe from a
+ * runtime-internal one, so the launcher must pass a descriptor it really
+ * opened.
+ */
+export function telemetryDescriptorProblem(fd: number, configPath?: string): string | null {
+  let st;
+  try {
+    st = fstatSync(fd);
+  } catch {
+    return null; // "not open" is reported by the caller
+  }
+  if (configPath) {
+    const m = /^\/(?:proc\/self|dev)\/fd\/(\d+)$/.exec(configPath.trim());
+    let same = m !== null && Number(m[1]) === fd;
+    if (!same) {
+      try {
+        const cfg = statSync(configPath);
+        same = cfg.dev === st.dev && cfg.ino === st.ino;
+      } catch { /* no config file there: no collision */ }
+    }
+    if (same) return 'is the config file (SC_CONFIG_PATH)';
+  }
+  if (!st.isFIFO() && !st.isFile() && !st.isSocket() && !st.isCharacterDevice()) {
+    return 'is not a pipe, file, socket or character device (a runtime-internal descriptor?)';
+  }
+  if (process.platform === 'linux' && st.isFIFO()) {
+    const targets = linuxDescriptorTargets();
+    const mine = targets?.get(fd);
+    if (targets && mine) {
+      for (const [other, target] of targets) {
+        if (other !== fd && target === mine) {
+          return 'is a pipe whose other end this process also holds (a runtime-internal descriptor?)';
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * On Linux, open a private copy of the inherited descriptor that refers to
+ * the same pipe or file (reopened through /proc/self/fd). The inherited
+ * number stays open and untouched: it may also be in use elsewhere, and
+ * closing a number the launcher did not really pass would close one of the
+ * runtime's own descriptors.
  *
  * What this buys:
  * - Pipes are reopened O_NONBLOCK, so the final write can never block exit.
- *   This is the main value of the swap.
- * - The copy is close-on-exec, and the inherited number is closed, so tool
- *   children do not inherit the descriptor by accident. Node 24 already marks
- *   inherited descriptors close-on-exec at startup.
+ * - The copy is close-on-exec. Node already marks inherited descriptors
+ *   close-on-exec at startup, so tool children inherit neither.
  *
- * What it does NOT buy (trust model): code running as the same uid, such as
- * tool children in the sandbox, can still open `/proc/<scc pid>/fd/<n>` for
- * read or write whatever the original mode. It can read, replace, or append
- * to the line, or hold the pipe open and delay the launcher's EOF (for
- * example after setsid, once scc has exited). The line is an unauthenticated
- * self-report for evaluation only. Consumers must follow the contract in
- * docs/non-interactive-mode.md and never use it for gating.
+ * What it does NOT buy:
+ * - Sockets, such as the socketpair a Node launcher gets from
+ *   stdio: 'pipe', cannot be reopened and keep their flags. So do
+ *   descriptors on non-Linux platforms. A write to them can block until the
+ *   launcher reads, which is why the consumer contract asks for a
+ *   concurrent read.
+ * - Trust model: code running as the same uid, such as tool children in the
+ *   sandbox, can still open `/proc/<scc pid>/fd/<n>` for reading or writing
+ *   whatever the original mode. It can read, replace or append to the line,
+ *   or hold the pipe open and delay the launcher's EOF (for example after
+ *   setsid, once scc has exited). The line is an unauthenticated self-report
+ *   for evaluation only. Consumers must follow the contract in
+ *   docs/non-interactive-mode.md and never use it for gating.
  *
+ * Edge cases:
  * - A read-only descriptor is never upgraded to a writable one: it is kept
  *   as is, so the write fails and is reported.
- * - Sockets and other descriptor types are kept as is.
  * - A pipe that cannot be reopened non-blocking is skipped: its original
  *   flags may block the final write, and telemetry must never hold up exit.
  * - Any other failure keeps the original descriptor.
@@ -642,7 +717,6 @@ function privatizeDescriptor(fd: number): PrivatizeResult {
       closeSync(dup);
       throw new Error('descriptor identity changed');
     }
-    closeSync(fd);
     return { fd: dup };
   } catch {
     return before.isFIFO()
@@ -655,26 +729,42 @@ function sleepMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** How long a full reader may hold up the final write. */
+export const TELEMETRY_WRITE_DEADLINE_MS = 1000;
+
+export interface WriteAllDeps {
+  write?: (fd: number, data: Buffer, offset: number, length: number) => number;
+  sleep?: (ms: number) => void;
+  now?: () => number;
+}
+
 /**
- * Synchronous bounded write; tolerates partial writes and EAGAIN for ~1s.
- * If the reader stays full past that, or the process is killed mid-write, a
- * partial line can reach the descriptor. Consumers must therefore require the
- * trailing newline.
+ * Synchronous bounded write. It tolerates partial writes, and retries EAGAIN
+ * every 5 ms until a time deadline (TELEMETRY_WRITE_DEADLINE_MS), so the
+ * window holds under load. Returns how many times it had to wait. If the
+ * reader stays full past the deadline, or the process is killed mid-write, a
+ * partial line can reach the descriptor. Consumers must therefore require
+ * the trailing newline.
  */
-function writeAll(fd: number, data: Buffer): void {
+export function writeAll(fd: number, data: Buffer, deps: WriteAllDeps = {}): number {
+  const write = deps.write ?? ((f, d, o, l) => writeSync(f, d, o, l));
+  const sleep = deps.sleep ?? sleepMs;
+  const now = deps.now ?? Date.now;
   let offset = 0;
-  let retries = 0;
+  let waits = 0;
+  let deadline: number | null = null;
   while (offset < data.length) {
     try {
-      offset += writeSync(fd, data, offset, data.length - offset);
+      offset += write(fd, data, offset, data.length - offset);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'EAGAIN' && retries++ < 200) {
-        sleepMs(5);
-        continue;
-      }
-      throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'EAGAIN') throw err;
+      deadline ??= now() + TELEMETRY_WRITE_DEADLINE_MS;
+      if (now() >= deadline) throw err;
+      waits++;
+      sleep(5);
     }
   }
+  return waits;
 }
 
 export interface TelemetrySinkOptions {
@@ -687,8 +777,10 @@ export interface TelemetrySinkOptions {
   stderr?: (line: string) => void;
   now?: () => number;
   maxBytes?: number;
-  /** Swap the inherited fd for a private close-on-exec copy (Linux). Default true. */
+  /** Open a private non-blocking close-on-exec copy of the inherited fd (Linux). Default true. */
   privatize?: boolean;
+  /** The config file path (SC_CONFIG_PATH); telemetry is skipped when the fd is that file. */
+  configPath?: string;
 }
 
 /**
@@ -719,6 +811,13 @@ export class TelemetrySink {
         fstatSync(this.fd);
       } catch {
         this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is not open; telemetry skipped`);
+        this.fd = null;
+      }
+    }
+    if (this.fd !== null) {
+      const problem = telemetryDescriptorProblem(this.fd, options.configPath);
+      if (problem) {
+        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) ${problem}; telemetry skipped`);
         this.fd = null;
       }
     }
@@ -790,7 +889,8 @@ export class TelemetrySink {
     const fd = this.fd;
     try {
       const line = serializeTelemetry(this.build(exitCode), this.options.maxBytes ?? TELEMETRY_MAX_BYTES);
-      writeAll(fd, Buffer.from(line, 'utf-8'));
+      const waits = writeAll(fd, Buffer.from(line, 'utf-8'));
+      if (waits > 0) this.stderr(`scc: telemetry write to descriptor ${fd} waited for the reader (${waits} retries)`);
       return true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code ?? 'error';

@@ -205,7 +205,7 @@ It is still an unauthenticated self-report: see the trust model and consumer
 contract below.
 
 ```bash
-scc chat -yq --prompt-file task.md --telemetry-fd 3 3>telemetry.jsonl
+scc chat -yq --prompt-file task.md --telemetry-fd 5 5>telemetry.jsonl
 ```
 
 | Field | Meaning |
@@ -228,23 +228,33 @@ Guarantees:
   and revision, and registered tool names. It never carries paths, arguments,
   file contents, prompts, model text, environment values or secrets.
 - **Bounded.** The line is at most 32 KiB, below the default Linux pipe
-  capacity, so the write cannot block on a launcher that reads after exit.
+  capacity.
   Larger summaries shed per-step records first and set `truncated: true`.
-- **Never fatal.** An invalid value, or a descriptor that is not open or
-  fails to accept the write, is one stderr note; the run and its exit code
-  are unchanged.
-- **Launcher-owned, not tamper-proof.** On Linux, scc tries at startup to
-  replace an inherited pipe or file descriptor with a private non-blocking,
-  close-on-exec copy. The final write then cannot block exit, and tool
-  children do not inherit the descriptor by accident. It is not a security
-  boundary (see the trust model below).
+- **Never fatal.** Each of these is one stderr note, and the run and its
+  exit code are unchanged:
+  - an invalid value;
+  - a descriptor that is not open, or that fails to accept the write;
+  - a descriptor that is the config file (`SC_CONFIG_PATH`); never pass the
+    same descriptor for both;
+  - on Linux, a runtime-internal descriptor that a number the launcher did
+    not pass can name (an anonymous inode, or a pipe whose other end scc
+    holds).
+
+  On other platforms scc cannot tell an inherited pipe from a
+  runtime-internal one, so pass only a descriptor you opened.
+- **Launcher-owned, not tamper-proof.** On Linux, scc opens at startup a
+  private non-blocking, close-on-exec copy of an inherited pipe or file and
+  writes through it. The inherited number itself is never closed. Tool
+  children do not inherit either one, because Node marks inherited
+  descriptors close-on-exec. It is not a security boundary (see the trust
+  model below).
+  - A pipe copy cannot block exit. A pipe that cannot be reopened
+    non-blocking is skipped with a stderr note.
   - A read-only descriptor is never made writable.
-  - A socket, or a file whose copy fails, is kept as inherited.
-  - A pipe that cannot be reopened non-blocking is skipped with a stderr
-    note, so the write never blocks exit.
-  - On macOS and Windows the inherited descriptor is used as is. The launcher
-    should read it concurrently, or hand over a pipe with at least 32 KiB
-    free.
+  - Sockets keep their own flags, and so does any descriptor on macOS or
+    Windows. A Node launcher's `stdio: 'pipe'` is a socketpair. The write to
+    these can block until the launcher reads, so read concurrently (consumer
+    contract, item 1).
 - **Delegation.** With `--devcontainer`, a host process that delegates the
   run into the container writes no summary (record it as unavailable).
 - **Additive.** The stdout manifest and `--summary-file` keep their v1 shape.

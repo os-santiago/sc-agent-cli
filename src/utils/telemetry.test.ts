@@ -3,7 +3,7 @@
 
 import { afterEach, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,9 @@ import {
   telemetryFdFromArgv,
   type TelemetryOutcome,
   type TelemetrySummary,
+  telemetryDescriptorProblem,
+  writeAll,
+  TELEMETRY_WRITE_DEADLINE_MS,
 } from './telemetry.js';
 import { ProviderFailoverError } from '../core/failover.js';
 
@@ -496,7 +499,7 @@ describe('descriptor handling', () => {
     assert.equal(s.runStarted, false);
   });
 
-  test.skipIf(process.platform !== 'linux')('linux: the inherited descriptor is swapped for a private copy', () => {
+  test.skipIf(process.platform !== 'linux')('linux: the sink writes through a private copy and leaves the inherited number open', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
     // The test keeps its own read descriptor; the launcher-side descriptor
     // handed to the sink is a second open of the same file.
@@ -506,7 +509,7 @@ describe('descriptor handling', () => {
     opened.push(fd);
     writeSync(fd, 'launcher-header\n');
     const sink = new TelemetrySink({ fd });
-    assert.throws(() => fstatSync(fd), /EBADF/, 'original descriptor number is closed');
+    assert.doesNotThrow(() => fstatSync(fd), 'the inherited number is never closed');
     assert.equal(sink.flush(0), true);
     const [header, line] = readFd(reader).split('\n');
     assert.equal(header, 'launcher-header', 'a file descriptor is appended to, never overwritten');
@@ -571,5 +574,115 @@ describe('schema file', () => {
     const raw = summaryFor(0);
     (raw.tools.byTool as Record<string, unknown>)['mcp__srv__tool'] = { ok: 1, error: 0, refused: 0 };
     assert.equal(validate(raw), false);
+  });
+});
+
+describe('descriptor checks (review round 3)', () => {
+  const opened: number[] = [];
+  let dir = '';
+  afterEach(() => {
+    for (const fd of opened.splice(0)) { try { closeSync(fd); } catch { /* closed */ } }
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = '';
+  });
+
+  test('the config file is refused: /proc/self/fd/N, /dev/fd/N and the same inode', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-cfg-'));
+    const cfg = join(dir, 'config.json');
+    writeFileSync(cfg, '{"model":{}}\n');
+    const fd = openSync(cfg, 'r+');
+    opened.push(fd);
+    assert.match(telemetryDescriptorProblem(fd, `/proc/self/fd/${fd}`) ?? '', /config file/);
+    assert.match(telemetryDescriptorProblem(fd, `/dev/fd/${fd}`) ?? '', /config file/);
+    assert.match(telemetryDescriptorProblem(fd, cfg) ?? '', /config file/);
+    assert.equal(telemetryDescriptorProblem(fd, join(dir, 'other.json')), null, 'a different (missing) path is no collision');
+    assert.equal(telemetryDescriptorProblem(fd, undefined), null);
+  });
+
+  test('a sink on the config descriptor writes nothing and says why', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-cfg-'));
+    const cfg = join(dir, 'config.json');
+    writeFileSync(cfg, '{"model":{}}\n');
+    const fd = openSync(cfg, 'r+');
+    opened.push(fd);
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, configPath: cfg, stderr: (l) => notes.push(l) });
+    assert.equal(sink.enabled, false);
+    assert.equal(sink.flush(0), false);
+    assert.equal(readFileSync(cfg, 'utf-8'), '{"model":{}}\n', 'the config is byte-identical');
+    assert.match(notes.join('\n'), /is the config file \(SC_CONFIG_PATH\); telemetry skipped/);
+  });
+
+  const linux = test.skipIf(process.platform !== 'linux');
+
+  /** A descriptor of this (Node) process whose /proc target matches, if any. */
+  function ownDescriptor(match: (target: string, all: string[]) => boolean): number | null {
+    const entries = readdirSync('/proc/self/fd').map((n) => {
+      try { return [Number(n), readlinkSync(`/proc/self/fd/${n}`)] as const; } catch { return null; }
+    }).filter((e): e is readonly [number, string] => e !== null && e[0] > 2);
+    const targets = entries.map(([, t]) => t);
+    return entries.find(([, t]) => match(t, targets))?.[0] ?? null;
+  }
+
+  linux('runtime-internal descriptors are refused: anonymous inodes and self-held pipes', () => {
+    const anon = ownDescriptor((t) => t.startsWith('anon_inode:'));
+    assert.ok(anon !== null, 'Node holds an epoll/eventfd descriptor');
+    assert.match(telemetryDescriptorProblem(anon) ?? '', /not a pipe, file, socket or character device/);
+    const pipe = ownDescriptor((t, all) => t.startsWith('pipe:') && all.filter((x) => x === t).length > 1);
+    assert.ok(pipe !== null, 'Node holds both ends of an internal pipe');
+    assert.match(telemetryDescriptorProblem(pipe) ?? '', /other end this process also holds/);
+  });
+
+  test('a regular file is accepted', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-ok-'));
+    const fd = openSync(join(dir, 't.jsonl'), 'w');
+    opened.push(fd);
+    assert.equal(telemetryDescriptorProblem(fd), null);
+  });
+});
+
+describe('writeAll (injectable writer)', () => {
+  const eagain = (): never => { throw Object.assign(new Error('EAGAIN'), { code: 'EAGAIN' }); };
+  const fakeClock = () => {
+    let t = 0;
+    return { now: () => t, sleep: (ms: number) => { t += ms; } };
+  };
+
+  test('EAGAIN k times, then partial writes: the whole line arrives and the waits are counted', () => {
+    const clock = fakeClock();
+    const out: number[] = [];
+    let calls = 0;
+    const data = Buffer.from('0123456789\n');
+    const waits = writeAll(7, data, {
+      ...clock,
+      write: (_fd, d, offset, length) => {
+        calls++;
+        if (calls <= 3) eagain();
+        const n = Math.min(4, length);
+        for (let i = 0; i < n; i++) out.push(d[offset + i]);
+        return n;
+      },
+    });
+    assert.equal(waits, 3);
+    assert.equal(Buffer.from(out).toString(), '0123456789\n');
+  });
+
+  test('a reader that stays full fails once the time deadline passes', () => {
+    const clock = fakeClock();
+    let calls = 0;
+    assert.throws(
+      () => writeAll(7, Buffer.from('x\n'), { ...clock, write: () => { calls++; return eagain(); } }),
+      /EAGAIN/,
+    );
+    assert.equal(clock.now() >= TELEMETRY_WRITE_DEADLINE_MS, true, 'it waited the whole deadline');
+    assert.equal(calls, TELEMETRY_WRITE_DEADLINE_MS / 5 + 1, 'one attempt per 5 ms slot, then the final one');
+  });
+
+  test('errors other than EAGAIN are not retried', () => {
+    let calls = 0;
+    assert.throws(() => writeAll(7, Buffer.from('x'), {
+      write: () => { calls++; throw Object.assign(new Error('EPIPE'), { code: 'EPIPE' }); },
+    }), /EPIPE/);
+    assert.equal(calls, 1);
   });
 });

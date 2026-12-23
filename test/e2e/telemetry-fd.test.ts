@@ -26,7 +26,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Ajv from 'ajv';
 import {
@@ -431,8 +431,9 @@ function drainFifo(fd: number): { data: Buffer; eof: boolean } {
 }
 
 /** Fill the FIFO until a non-blocking write fails with EAGAIN; returns the bytes written. */
-function fillFifo(path: string): number {
-  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+function fillFifo(fifo: Fifo): number {
+  // Derived from the read end, like makeFifo: the path is never reopened.
+  const fd = openSync(`/proc/self/fd/${fifo.readFd}`, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
   let total = 0;
   try {
     for (const size of [65536, 4096, 1]) {
@@ -517,7 +518,7 @@ function descriptorsOn(pid: number, path: string): Array<{ fd: number; flags: nu
 }
 
 describe('--telemetry-fd: a real FIFO (Linux)', () => {
-  linux('the inherited FIFO is replaced by a non-blocking close-on-exec copy', async () => {
+  linux('scc adds a non-blocking close-on-exec copy of the FIFO and leaves fd 3 open', async () => {
     const fifo = makeFifo();
     cleanups.push(fifo.dispose);
     const { ws, provider } = await fixture([{ kind: 'message', content: '4.', delayMs: 1500 }]);
@@ -540,17 +541,21 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
       },
     });
     assert.equal(r.code, 10, describeFdRun(r));
-    assert.equal(seen.length, 1, `expected one descriptor on the FIFO, saw ${JSON.stringify(seen)}`);
-    assert.notEqual(seen[0].fd, 3, 'the inherited descriptor number is closed');
-    assert.ok(seen[0].flags & fsConstants.O_NONBLOCK, `copy must be O_NONBLOCK (flags ${seen[0].flags.toString(8)})`);
-    assert.ok(seen[0].flags & 0o2000000, `copy must be O_CLOEXEC (flags ${seen[0].flags.toString(8)})`);
+    assert.equal(seen.length, 2, `expected fd 3 and one private copy on the FIFO, saw ${JSON.stringify(seen)}`);
+    const inherited = seen.find((d) => d.fd === 3);
+    const copy = seen.find((d) => d.fd !== 3);
+    assert.ok(inherited, 'the inherited number is never closed');
+    assert.ok(copy, 'a private copy exists');
+    assert.ok(copy.flags & fsConstants.O_NONBLOCK, `copy must be O_NONBLOCK (flags ${copy.flags.toString(8)})`);
+    assert.ok(copy.flags & 0o2000000, `copy must be O_CLOEXEC (flags ${copy.flags.toString(8)})`);
+    assert.ok(inherited.flags & 0o2000000, 'Node marks the inherited number close-on-exec');
     assert.equal(telemetryOf(r).exitKind, 'no_changes');
   });
 
   linux('a full FIFO is retried until the reader drains it (EAGAIN), and the line arrives whole', async () => {
     const fifo = makeFifo();
     cleanups.push(fifo.dispose);
-    const filled = fillFifo(fifo.path);
+    const filled = fillFifo(fifo);
     const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
     const r = await runWithFifo({
       args: ['chat', ...BATCH],
@@ -569,6 +574,9 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     });
     assert.equal(r.code, 10, describeFdRun(r));
     assert.doesNotMatch(r.stderr, /telemetry write .* failed/, describeFdRun(r));
+    // scc reports when it had to wait for a full reader, so this proves the
+    // EAGAIN retry ran (not just that draining started early).
+    assert.match(r.stderr, /telemetry write to descriptor \d+ waited for the reader \(\d+ retries\)/, describeFdRun(r));
     assert.ok(r.raw.length > filled, 'the summary followed the filler');
     const line = r.raw.subarray(filled).toString('utf8');
     assert.ok(line.endsWith('\n'), 'the line is newline-terminated');
@@ -624,6 +632,57 @@ describe('--telemetry-fd: bounds and early signals', () => {
     assert.equal(t.signal, 'SIGTERM');
     assert.equal(t.runStarted, false);
     assert.equal(provider.requests.filter((q) => q.url.endsWith('/chat/completions')).length, 0);
+  });
+});
+
+describe('--telemetry-fd: descriptors the launcher did not mean (review round 3)', () => {
+  linux('telemetry on the config descriptor is refused; the config still loads and stays byte-identical', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    // The config arrives only on fd 3, as with ai-sdlc's memfd config.
+    const project = JSON.parse(await readFile(join(ws, '.sc-agent.json'), 'utf-8')) as { model: Record<string, unknown> };
+    await rm(join(ws, '.sc-agent.json'));
+    const confDir = mkdtempSync(join(tmpdir(), 'sc-telemetry-cfgfd-'));
+    cleanups.push(() => rmSync(confDir, { recursive: true, force: true }));
+    const confPath = join(confDir, 'config.json');
+    const config = `${JSON.stringify({ model: { ...project.model, model: 'config-on-fd-3' } })}\n`;
+    await writeFile(confPath, config, { mode: 0o600 });
+    const confFd = openSync(confPath, 'r+');
+    cleanups.push(() => { try { closeSync(confFd); } catch { /* closed */ } });
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md'], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl, SC_CONFIG_PATH: '/proc/self/fd/3', SC_TELEMETRY_FD: '3' })),
+        stdio: ['pipe', 'pipe', 'pipe', confFd],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      child.on('error', reject);
+      child.on('close', (code, signal) => resolvePromise({ code, signal, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw: '' }));
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.match(r.stderr, /telemetry descriptor 3 \(SC_TELEMETRY_FD\) is the config file \(SC_CONFIG_PATH\); telemetry skipped/);
+    const models = provider.requests.map((q) => (q.json as { model?: string } | null)?.model);
+    assert.ok(models.includes('config-on-fd-3'), `the fd-3 config was loaded (models seen: ${models.join(', ')})`);
+    assert.equal(readFileSync(confPath, 'utf-8'), config, 'the config file is byte-identical');
+  });
+
+  // Numbers above 2 that the launcher did not pass name Node's own epoll,
+  // io_uring, eventfd and internal-pipe descriptors. None may be written,
+  // closed or crash the process.
+  linux('a --telemetry-fd number that was not passed never crashes scc (fds 3-24)', () => {
+    const crashed: string[] = [];
+    for (let n = 3; n <= 24; n++) {
+      const r = spawnSync(process.execPath, [CLI_BIN, '--version', '--telemetry-fd', String(n)], {
+        env: cleanEnv({}),
+        encoding: 'utf-8',
+        timeout: 20_000,
+      });
+      if (r.status !== 0 || r.signal !== null) crashed.push(`fd ${n}: status=${r.status} signal=${r.signal} stderr=${r.stderr}`);
+    }
+    assert.deepEqual(crashed, []);
   });
 });
 

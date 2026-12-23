@@ -30,6 +30,7 @@ const { version: packageVersion } = require('../package.json') as { version: str
 // unusable descriptor is a stderr note, never a failure.
 installTelemetrySink(telemetryFdFromArgv(process.argv.slice(2)), process.env, {
   version: packageVersion,
+  configPath: process.env.SC_CONFIG_PATH,
   revision: () => resolveEngineRevision(),
 });
 
