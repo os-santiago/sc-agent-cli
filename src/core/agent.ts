@@ -460,6 +460,7 @@ export class Agent {
       }
       this.auditRun.llmRequest(iterations, this._phaseModel ?? this.options.config.model.model, messages.length, reqEstTokens);
       const llmStartTime = Date.now();
+      this.telemetry.noteModelCallStart({ promptTokens: reqEstTokens, startedAt: llmStartTime });
 
       // Show thinking indicator on first iteration
       if (iterations === 1 && !this.options.quiet) {

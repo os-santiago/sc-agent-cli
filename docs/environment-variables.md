@@ -414,7 +414,7 @@ The descriptor belongs to the launcher and must really be inherited from it. Eac
 - a value naming a standard stream (`0`–`2`);
 - a descriptor that is not open;
 - a descriptor that is the config file (`SC_CONFIG_PATH` names `/proc/self/fd/<n>` or `/dev/fd/<n>`, or the same file). Never pass the same descriptor for both;
-- on Linux, a runtime-internal descriptor that a number the launcher did not pass can name: an anonymous inode (epoll, eventfd) or a pipe whose other end scc itself holds.
+- on Linux, a runtime-internal descriptor that a number the launcher did not pass can name: an anonymous inode (epoll, eventfd), the read end of a pipe, or a pipe whose read end scc itself holds. Another write end of the launcher's pipe (for example `--telemetry-fd 3 3>&1`) is fine.
 
 On other platforms scc cannot tell an inherited pipe from a runtime-internal one, so pass only a number you opened.
 

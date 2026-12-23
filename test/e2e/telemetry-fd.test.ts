@@ -127,8 +127,9 @@ function describeFdRun(r: FdRun): string {
 
 /** Exactly one schema-valid, bounded line on the descriptor. */
 function telemetryOf(r: FdRun): Telemetry {
-  const lines = r.telemetryRaw.split('\n').filter(Boolean);
-  assert.equal(lines.length, 1, `expected one telemetry line\n${describeFdRun(r)}`);
+  // Exactly one newline-terminated line: nothing before, nothing after.
+  assert.match(r.telemetryRaw, /^[^\n]+\n$/, `expected exactly one newline-terminated telemetry line\n${describeFdRun(r)}`);
+  const lines = [r.telemetryRaw.slice(0, -1)];
   assert.ok(Buffer.byteLength(r.telemetryRaw) <= TELEMETRY_MAX_BYTES);
   const parsed = JSON.parse(lines[0]) as Telemetry;
   assert.ok(validate(parsed), `schema violations: ${JSON.stringify(validate.errors)}\n${lines[0]}`);
@@ -334,6 +335,8 @@ describe('--telemetry-fd: one summary on every exit path', () => {
     const t = telemetryOf(r);
     assert.equal(t.exitKind, 'interrupted');
     assert.equal(t.signal, 'SIGTERM');
+    assert.equal(t.stepCount, 1, 'the in-flight model call is counted');
+    assert.equal(t.steps[0]?.failed, true);
   });
 
   test('SC_TELEMETRY_FD is the env equivalent of the flag', async () => {
@@ -636,6 +639,11 @@ describe('--telemetry-fd: bounds and early signals', () => {
 });
 
 describe('--telemetry-fd: descriptors the launcher did not mean (review round 3)', () => {
+  test('a --telemetry-fd token consumed as another option\'s value requests nothing', async () => {
+    const r = await chat([{ kind: 'message', content: '4.' }], ['-q', '-y', '--prompt-file', '--telemetry-fd=3']);
+    assert.equal(r.telemetryRaw, '', describeFdRun(r));
+  });
+
   linux('telemetry on the config descriptor is refused; the config still loads and stays byte-identical', async () => {
     const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
     // The config arrives only on fd 3, as with ai-sdlc's memfd config.
@@ -667,7 +675,40 @@ describe('--telemetry-fd: descriptors the launcher did not mean (review round 3)
     assert.match(r.stderr, /telemetry descriptor 3 \(SC_TELEMETRY_FD\) is the config file \(SC_CONFIG_PATH\); telemetry skipped/);
     const models = provider.requests.map((q) => (q.json as { model?: string } | null)?.model);
     assert.ok(models.includes('config-on-fd-3'), `the fd-3 config was loaded (models seen: ${models.join(', ')})`);
-    assert.equal(readFileSync(confPath, 'utf-8'), config, 'the config file is byte-identical');
+    const back = Buffer.alloc(4096);
+    const n = readSync(confFd, back, 0, back.length, 0);
+    assert.equal(back.subarray(0, n).toString('utf-8'), config, 'the config file is byte-identical');
+  });
+
+  linux('a second write end of the same pipe is accepted (--telemetry-fd 3 3>&1)', async () => {
+    const fifo = makeFifo();
+    cleanups.push(fifo.dispose);
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    const chunks: Buffer[] = [];
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', ...BATCH], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl })),
+        stdio: ['pipe', fifo.writeFd, 'pipe', fifo.writeFd],
+      });
+      closeSync(fifo.writeFd);
+      let stderr = '';
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      const poll = setInterval(() => { const { data } = drainFifo(fifo.readFd); if (data.length) chunks.push(data); }, 20);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearInterval(poll);
+        const { data } = drainFifo(fifo.readFd);
+        if (data.length) chunks.push(data);
+        resolvePromise({ code, signal, stdout: '', stderr: stripAnsi(stderr), telemetryRaw: Buffer.concat(chunks).toString('utf8') });
+      });
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.doesNotMatch(r.stderr, /telemetry skipped/, describeFdRun(r));
+    const summary = r.telemetryRaw.split('\n').find((l) => l.startsWith('{"schemaVersion":2'));
+    assert.ok(summary, `the summary reached the shared pipe\n${describeFdRun(r)}`);
+    assert.ok(validate(JSON.parse(summary)), JSON.stringify(validate.errors));
   });
 
   // Numbers above 2 that the launcher did not pass name Node's own epoll,

@@ -240,6 +240,8 @@ export class RunTelemetry {
   private mutatingError = 0;
   private runStartedAt: number | null = null;
   private runEndedAt: number | null = null;
+  /** A model call that started and has not finished (the process may exit during it). */
+  private pending: { promptTokens: number; startedAt: number } | null = null;
 
   noteRunStart(now = Date.now()): void {
     if (this.runStartedAt === null) this.runStartedAt = now;
@@ -250,7 +252,17 @@ export class RunTelemetry {
     if (this.runStartedAt !== null) this.runEndedAt = now;
   }
 
+  /**
+   * A model call is starting. If the process exits before noteModelCall
+   * records it (for example on SIGTERM mid-request), the snapshot still
+   * counts it, as a failed step with the time waited so far.
+   */
+  noteModelCallStart(rec: { promptTokens?: number; startedAt?: number } = {}): void {
+    this.pending = { promptTokens: count(rec.promptTokens), startedAt: rec.startedAt ?? Date.now() };
+  }
+
   noteModelCall(rec: ModelCallRecord): void {
+    this.pending = null;
     const step: TelemetryStep = {
       promptTokens: count(rec.promptTokens),
       completionTokens: count(rec.completionTokens),
@@ -280,8 +292,10 @@ export class RunTelemetry {
   }
 
   noteToolOutcome(rec: ToolOutcomeRecord): void {
-    let name = rec.tool === null || !TOOL_NAME_RE.test(rec.tool) ? UNKNOWN_TOOL
-      : rec.tool.startsWith('mcp__') ? MCP_TOOL
+    // MCP first: a registered MCP tool can have a long local name, and its
+    // server and tool names are never published.
+    let name = rec.tool !== null && rec.tool.startsWith('mcp__') ? MCP_TOOL
+      : rec.tool === null || !TOOL_NAME_RE.test(rec.tool) ? UNKNOWN_TOOL
       : rec.tool;
     if (!this.tools.has(name) && name !== UNKNOWN_TOOL && name !== MCP_TOOL && this.namedToolCount() >= TELEMETRY_MAX_TOOLS) {
       name = OTHER_TOOL;
@@ -330,14 +344,33 @@ export class RunTelemetry {
     const sorted = [...this.byteSamples].sort((a, b) => a - b);
     const p50 = sorted.length === 0 ? 0 : sorted[Math.floor((sorted.length - 1) / 2)];
     const runMs = this.runStartedAt === null ? 0 : (this.runEndedAt ?? now) - this.runStartedAt;
+    const steps = this.steps.map((s) => ({ ...s }));
+    let stepCount = this.stepCount;
+    let failedSteps = this.failedSteps;
+    let promptTokens = this.promptTokens;
+    let modelWaitMs = this.modelWaitMs;
+    if (this.pending) {
+      // The unfinished call: counted once, as failed, with no response data.
+      const waited = count(now - this.pending.startedAt);
+      stepCount++;
+      failedSteps++;
+      promptTokens = add(promptTokens, this.pending.promptTokens);
+      modelWaitMs = add(modelWaitMs, waited);
+      if (steps.length < TELEMETRY_MAX_STEPS) {
+        steps.push({
+          promptTokens: this.pending.promptTokens, completionTokens: 0, cachedTokens: 0, usageReported: false,
+          requestBytes: 0, modelWaitMs: waited, toolCalls: 0, failed: true,
+        });
+      }
+    }
     return {
       runStarted: this.runStartedAt !== null,
-      stepCount: this.stepCount,
-      failedSteps: this.failedSteps,
-      steps: this.steps.map((s) => ({ ...s })),
-      tokens: { prompt: this.promptTokens, completion: this.completionTokens, cached: this.cachedTokens },
+      stepCount,
+      failedSteps,
+      steps,
+      tokens: { prompt: promptTokens, completion: this.completionTokens, cached: this.cachedTokens },
       requestBytes: { max: this.maxRequestBytes, p50, total: this.totalRequestBytes },
-      modelWaitMs: this.modelWaitMs,
+      modelWaitMs,
       runMs: count(runMs),
       tools: { calls: add(add(ok, error), refused), ok, error, refused, byTool },
       refusedWrites: this.refusedWrites,
@@ -560,8 +593,17 @@ export function parseTelemetryFd(raw: string | undefined): { fd: number | null; 
  * The raw `--telemetry-fd` value from argv, scanned before commander parses
  * so that usage errors commander itself reports still produce a summary.
  * Scanning stops at the `--` terminator. Returns undefined when absent.
+ *
+ * `valueOptions` lists the other options that take a value, as commander
+ * would read them. A token they consume (for example
+ * `--prompt-file --telemetry-fd=3`) is a value, not a telemetry request.
+ * `required` options always consume the next token; `optional` ones consume
+ * it only when it does not start with '-'.
  */
-export function telemetryFdFromArgv(argv: readonly string[]): string | undefined {
+export function telemetryFdFromArgv(
+  argv: readonly string[],
+  valueOptions: ReadonlyMap<string, 'required' | 'optional'> = new Map(),
+): string | undefined {
   let value: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -571,9 +613,29 @@ export function telemetryFdFromArgv(argv: readonly string[]): string | undefined
       i++;
     } else if (arg.startsWith('--telemetry-fd=')) {
       value = arg.slice('--telemetry-fd='.length);
+    } else {
+      const kind = valueOptions.get(arg);
+      const next = argv[i + 1];
+      if (kind === 'required' || (kind === 'optional' && next !== undefined && !next.startsWith('-'))) i++;
     }
   }
   return value;
+}
+
+/** Options (long and short flags) that take a value, from commander commands. */
+export function commanderValueOptions(
+  commands: ReadonlyArray<{ options: ReadonlyArray<{ long?: string; short?: string; required?: boolean; optional?: boolean }> }>,
+): Map<string, 'required' | 'optional'> {
+  const map = new Map<string, 'required' | 'optional'>();
+  for (const cmd of commands) {
+    for (const o of cmd.options) {
+      const kind = o.required ? 'required' : o.optional ? 'optional' : null;
+      if (!kind) continue;
+      if (o.long && o.long !== '--telemetry-fd') map.set(o.long, kind);
+      if (o.short) map.set(o.short, kind);
+    }
+  }
+  return map;
 }
 
 /** Outcome of the Linux descriptor swap. */
@@ -581,10 +643,18 @@ type PrivatizeResult =
   | { fd: number; skip?: undefined }
   | { fd: null; skip: string };
 
+/** Where descriptor access modes are read from; tests point it at a missing directory. */
+let linuxFdinfoDir = '/proc/self/fdinfo';
+
+/** Test hook: read access modes from another directory (null restores the default). */
+export function setFdinfoDirForTests(dir: string | null): void {
+  linuxFdinfoDir = dir ?? '/proc/self/fdinfo';
+}
+
 /** Access mode of an open descriptor from /proc/self/fdinfo (Linux), or null. */
-function linuxAccessMode(fd: number): 'read' | 'write' | 'readwrite' | null {
+function linuxAccessMode(fd: number, fdinfoDir = linuxFdinfoDir): 'read' | 'write' | 'readwrite' | null {
   try {
-    const info = readFileSync(`/proc/self/fdinfo/${fd}`, 'utf-8');
+    const info = readFileSync(`${fdinfoDir}/${fd}`, 'utf-8');
     const m = /^flags:\s*([0-7]+)$/m.exec(info);
     if (!m) return null;
     const mode = parseInt(m[1], 8) & 0o3;
@@ -619,9 +689,9 @@ function linuxDescriptorTargets(): Map<number, string> | null {
  * - **Not inherited (Linux).** A number the launcher did not pass can name
  *   one of the runtime's own descriptors, and writing there can crash the
  *   process. The runtime's descriptors are anonymous inodes (epoll,
- *   io_uring, eventfd) and pipes whose other end this process also holds.
- *   Both are refused. A launcher pipe has its read end in the launcher, not
- *   here. Pipes, regular files and memfds, sockets and character devices are
+ *   io_uring, eventfd), pipe read ends, and pipes whose read end this
+ *   process also holds. All are refused. A launcher pipe has its read end in
+ *   the launcher, not here; another write end of it here is fine. Pipes, regular files and memfds, sockets and character devices are
  *   accepted.
  *
  * On other platforms scc cannot tell an inherited pipe from a
@@ -646,16 +716,23 @@ export function telemetryDescriptorProblem(fd: number, configPath?: string): str
     }
     if (same) return 'is the config file (SC_CONFIG_PATH)';
   }
-  if (!st.isFIFO() && !st.isFile() && !st.isSocket() && !st.isCharacterDevice()) {
+  // On other platforms (Windows pipes report no file type) this cannot be
+  // checked; see the comment above.
+  if (process.platform === 'linux' && !st.isFIFO() && !st.isFile() && !st.isSocket() && !st.isCharacterDevice()) {
     return 'is not a pipe, file, socket or character device (a runtime-internal descriptor?)';
   }
   if (process.platform === 'linux' && st.isFIFO()) {
+    // Another write-only descriptor on the same pipe is fine (for example
+    // `--telemetry-fd 3 3>&1` with stdout on the launcher's pipe). A
+    // readable one means this process holds the read end, as the runtime's
+    // internal pipes do. An unknown mode is treated as readable.
+    if (linuxAccessMode(fd) !== 'write') return 'is not the write end of a pipe';
     const targets = linuxDescriptorTargets();
     const mine = targets?.get(fd);
     if (targets && mine) {
       for (const [other, target] of targets) {
-        if (other !== fd && target === mine) {
-          return 'is a pipe whose other end this process also holds (a runtime-internal descriptor?)';
+        if (other !== fd && target === mine && linuxAccessMode(other) !== 'write') {
+          return 'is a pipe whose read end this process also holds (a runtime-internal descriptor?)';
         }
       }
     }
@@ -705,7 +782,10 @@ function privatizeDescriptor(fd: number): PrivatizeResult {
     return { fd };
   }
   if (!before.isFIFO() && !before.isFile()) return { fd };
-  if (linuxAccessMode(fd) === 'read') return { fd };
+  const access = linuxAccessMode(fd);
+  if (access === 'read') return { fd };
+  // Never risk making a read-only descriptor writable.
+  if (access === null) return { fd: null, skip: 'has an access mode that cannot be read' };
   try {
     // Pipes: non-blocking, so opening never waits for a reader and the
     // write cannot block. Files and memfds: append, so a reopen never

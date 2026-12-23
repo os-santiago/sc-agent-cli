@@ -19,20 +19,10 @@ import { classifyError } from './utils/exit-codes.js';
 import { isAgentRole, AGENT_ROLES } from './core/roles.js';
 import type { AgentRole } from './core/roles.js';
 import type { DevcontainerRunInfo } from './core/devcontainer.js';
-import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv, getTelemetrySink, telemetryErrorClass } from './utils/telemetry.js';
+import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv, commanderValueOptions, getTelemetrySink, telemetryErrorClass } from './utils/telemetry.js';
 
 const require = createRequire(import.meta.url);
 const { version: packageVersion } = require('../package.json') as { version: string };
-
-// #640 run summary v2 on a launcher-owned descriptor. Installed before
-// argument parsing so every exit — including usage errors commander reports —
-// writes exactly one content-free summary from the process 'exit' event. An
-// unusable descriptor is a stderr note, never a failure.
-installTelemetrySink(telemetryFdFromArgv(process.argv.slice(2)), process.env, {
-  version: packageVersion,
-  configPath: process.env.SC_CONFIG_PATH,
-  revision: () => resolveEngineRevision(),
-});
 
 const program = new Command();
 
@@ -476,5 +466,18 @@ program
   .action(async (targetPath, options) => {
     await probeCommand(targetPath, options);
   });
+
+// #640 run summary v2 on a launcher-owned descriptor. Installed after the
+// commands are defined (so the argv pre-scan knows which options take a
+// value) and before argument parsing, so every exit, including usage errors
+// commander reports, writes exactly one content-free summary from the
+// process 'exit' event. An unusable descriptor is a stderr note, never a
+// failure.
+const allCommands = (cmd: Command): Command[] => [cmd, ...cmd.commands.flatMap(allCommands)];
+installTelemetrySink(telemetryFdFromArgv(process.argv.slice(2), commanderValueOptions(allCommands(program))), process.env, {
+  version: packageVersion,
+  configPath: process.env.SC_CONFIG_PATH,
+  revision: () => resolveEngineRevision(),
+});
 
 program.parse();

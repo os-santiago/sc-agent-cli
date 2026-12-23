@@ -237,8 +237,9 @@ Guarantees:
   - a descriptor that is the config file (`SC_CONFIG_PATH`); never pass the
     same descriptor for both;
   - on Linux, a runtime-internal descriptor that a number the launcher did
-    not pass can name (an anonymous inode, or a pipe whose other end scc
-    holds).
+    not pass can name (an anonymous inode, the read end of a pipe, or a
+    pipe whose read end scc holds; another write end of the launcher's
+    pipe, as with `--telemetry-fd 3 3>&1`, is fine).
 
   On other platforms scc cannot tell an inherited pipe from a
   runtime-internal one, so pass only a descriptor you opened.

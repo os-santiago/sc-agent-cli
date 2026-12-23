@@ -3,7 +3,7 @@
 
 import { afterEach, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,8 @@ import {
   type TelemetryOutcome,
   type TelemetrySummary,
   telemetryDescriptorProblem,
+  setFdinfoDirForTests,
+  commanderValueOptions,
   writeAll,
   TELEMETRY_WRITE_DEADLINE_MS,
 } from './telemetry.js';
@@ -602,14 +604,18 @@ describe('descriptor checks (review round 3)', () => {
   test('a sink on the config descriptor writes nothing and says why', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-cfg-'));
     const cfg = join(dir, 'config.json');
-    writeFileSync(cfg, '{"model":{}}\n');
-    const fd = openSync(cfg, 'r+');
+    const content = '{"model":{}}\n';
+    // One open creates and fills the file; it is read back through the fd.
+    const fd = openSync(cfg, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
     opened.push(fd);
+    writeSync(fd, content);
     const notes: string[] = [];
     const sink = new TelemetrySink({ fd, configPath: cfg, stderr: (l) => notes.push(l) });
     assert.equal(sink.enabled, false);
     assert.equal(sink.flush(0), false);
-    assert.equal(readFileSync(cfg, 'utf-8'), '{"model":{}}\n', 'the config is byte-identical');
+    const back = Buffer.alloc(256);
+    const n = readSync(fd, back, 0, back.length, 0);
+    assert.equal(back.subarray(0, n).toString('utf-8'), content, 'the config is byte-identical');
     assert.match(notes.join('\n'), /is the config file \(SC_CONFIG_PATH\); telemetry skipped/);
   });
 
@@ -628,9 +634,21 @@ describe('descriptor checks (review round 3)', () => {
     const anon = ownDescriptor((t) => t.startsWith('anon_inode:'));
     assert.ok(anon !== null, 'Node holds an epoll/eventfd descriptor');
     assert.match(telemetryDescriptorProblem(anon) ?? '', /not a pipe, file, socket or character device/);
-    const pipe = ownDescriptor((t, all) => t.startsWith('pipe:') && all.filter((x) => x === t).length > 1);
-    assert.ok(pipe !== null, 'Node holds both ends of an internal pipe');
-    assert.match(telemetryDescriptorProblem(pipe) ?? '', /other end this process also holds/);
+    const writeOnly = (fd: number): boolean =>
+      (parseInt(/^flags:\s*([0-7]+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, 'utf-8'))![1], 8) & 3) === 1;
+    const paired = (t: string, all: string[]) => t.startsWith('pipe:') && all.filter((x) => x === t).length > 1;
+    let writeEnd: number | null = null;
+    let readEnd: number | null = null;
+    for (const n of readdirSync('/proc/self/fd').map(Number).filter((n) => n > 2)) {
+      let t: string;
+      try { t = readlinkSync(`/proc/self/fd/${n}`); } catch { continue; }
+      const all = readdirSync('/proc/self/fd').map((x) => { try { return readlinkSync(`/proc/self/fd/${x}`); } catch { return ''; } });
+      if (!paired(t, all)) continue;
+      if (writeOnly(n)) writeEnd ??= n; else readEnd ??= n;
+    }
+    assert.ok(writeEnd !== null && readEnd !== null, 'Node holds both ends of an internal pipe');
+    assert.match(telemetryDescriptorProblem(writeEnd) ?? '', /read end this process also holds/);
+    assert.match(telemetryDescriptorProblem(readEnd) ?? '', /not the write end of a pipe/);
   });
 
   test('a regular file is accepted', () => {
@@ -684,5 +702,63 @@ describe('writeAll (injectable writer)', () => {
       write: () => { calls++; throw Object.assign(new Error('EPIPE'), { code: 'EPIPE' }); },
     }), /EPIPE/);
     assert.equal(calls, 1);
+  });
+});
+
+describe('review round 3 follow-ups', () => {
+  test('a value consumed by another option is not a telemetry request', () => {
+    const opts = commanderValueOptions([{ options: [
+      { long: '--prompt-file', required: true },
+      { long: '--resume', optional: true },
+      { short: '-p', long: '--permissions', required: true },
+      { long: '--yes' },
+      { long: '--telemetry-fd', required: true },
+    ] }]);
+    assert.equal(telemetryFdFromArgv(['chat', '--prompt-file', '--telemetry-fd=3'], opts), undefined);
+    assert.equal(telemetryFdFromArgv(['chat', '-p', '--telemetry-fd', '3'], opts), undefined);
+    assert.equal(telemetryFdFromArgv(['chat', '--prompt-file', 'task.md', '--telemetry-fd', '3'], opts), '3');
+    assert.equal(telemetryFdFromArgv(['chat', '--prompt-file', 'task.md', '--telemetry-fd=4'], opts), '4');
+    // An optional value never swallows a following option.
+    assert.equal(telemetryFdFromArgv(['chat', '--resume', '--telemetry-fd', '5'], opts), '5');
+    assert.equal(telemetryFdFromArgv(['chat', '--resume', 'id', '--telemetry-fd', '5'], opts), '5');
+    assert.equal(telemetryFdFromArgv(['chat', '--yes', '--telemetry-fd', '6'], opts), '6');
+  });
+
+  test('a model call that never finishes is still counted once, as failed', () => {
+    const t = new RunTelemetry();
+    t.noteModelCallStart({ promptTokens: 120, startedAt: 1_000 });
+    const pending = t.snapshot(1_500);
+    assert.equal(pending.stepCount, 1);
+    assert.equal(pending.failedSteps, 1);
+    assert.equal(pending.tokens.prompt, 120);
+    assert.equal(pending.modelWaitMs, 500);
+    assert.deepEqual(pending.steps[0], { promptTokens: 120, completionTokens: 0, cachedTokens: 0, usageReported: false, requestBytes: 0, modelWaitMs: 500, toolCalls: 0, failed: true });
+    t.noteModelCall({ promptTokens: 130, completionTokens: 7, modelWaitMs: 600 });
+    const done = t.snapshot(2_000);
+    assert.equal(done.stepCount, 1, 'a finished call replaces the pending one, never doubles it');
+    assert.equal(done.failedSteps, 0);
+    assert.equal(done.tokens.prompt, 130);
+  });
+
+  test('an MCP tool with a long local name still folds into _mcp', () => {
+    const t = new RunTelemetry();
+    t.noteToolOutcome({ tool: `mcp__srv__${'x'.repeat(70)}`, outcome: 'ok', mutating: false });
+    assert.deepEqual(Object.keys(t.snapshot().tools.byTool), [MCP_TOOL]);
+  });
+
+  test.skipIf(process.platform !== 'linux')('linux: an unreadable access mode skips telemetry instead of reopening for write', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-mode-'));
+    const fd = openSync(join(dir, 't.jsonl'), 'w');
+    setFdinfoDirForTests(join(dir, 'missing'));
+    try {
+      const notes: string[] = [];
+      const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
+      assert.equal(sink.enabled, false);
+      assert.match(notes.join('\n'), /has an access mode that cannot be read; telemetry skipped/);
+    } finally {
+      setFdinfoDirForTests(null);
+      closeSync(fd);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
