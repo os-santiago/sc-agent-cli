@@ -18,3 +18,18 @@ socket.write(
 ----
 const req = https.request(options, onResponse);
 req.end(serializedTelemetry);
+----
+import { request } from 'https';
+
+const body = JSON.stringify(telemetry);
+----
+const client = got.extend({ prefixUrl: base });
+await client.post('v1', {
+  json: telemetry,
+});
+----
+const child = spawn(
+  'curl',
+  ['--data-binary', '@-', target],
+);
+child.stdin.end(serializeTelemetry(summary));
