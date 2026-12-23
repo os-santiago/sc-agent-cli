@@ -264,12 +264,20 @@ function trackingStepScript(yaml: string, event: string): string {
 
 const PR_CONTEXT = path.join(FIXTURE_DIR, 'pr-context');
 
+// Git exports GIT_DIR, GIT_INDEX_FILE and friends to hooks. This test runs
+// from the pre-commit hook (vitest --changed), and inherited GIT_* variables
+// would point the scratch repo's commands at the real repository's index.
+// Every git and bash call below therefore runs without them.
+function scratchEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+}
+
 /** Commit `base` files, then `change` files on a branch, and run the PR-mode step; true when it fails. */
 function prStepFlags(base: Record<string, string>, change: Record<string, string>): boolean {
   const repo = mkdtempSync(path.join(tmpdir(), 'sc-scan-pr-'));
   try {
     const git = (...args: string[]): void => {
-      const r = spawnSync('git', ['-c', 'user.name=scan-test', '-c', 'user.email=scan-test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf-8' });
+      const r = spawnSync('git', ['-c', 'user.name=scan-test', '-c', 'user.email=scan-test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, env: scratchEnv(), encoding: 'utf-8' });
       assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
     };
     const put = (files: Record<string, string>): void => {
@@ -287,7 +295,7 @@ function prStepFlags(base: Record<string, string>, change: Record<string, string
     put(change);
     git('add', '-A');
     git('commit', '-q', '-m', 'change');
-    const r = spawnSync('bash', ['-c', trackingStepScript(workflow(), 'pull_request')], { cwd: repo, encoding: 'utf-8' });
+    const r = spawnSync('bash', ['-c', trackingStepScript(workflow(), 'pull_request')], { cwd: repo, env: scratchEnv(), encoding: 'utf-8' });
     assert.ok(r.status === 0 || r.status === 1, `step script failed to run (status ${r.status}): ${r.stderr}`);
     return r.status === 1;
   } finally {
@@ -301,6 +309,23 @@ test.skipIf(!bashAndGit)('security-scan: on PRs, telemetry added next to an exis
     true,
     'a one-line edit adding a telemetry field 3 lines below an unchanged egress call must fail the job',
   );
+});
+
+test.skipIf(!bashAndGit)('security-scan: the scratch-repo helper ignores inherited GIT_* variables', () => {
+  // Simulate the hook environment: a GIT_INDEX_FILE that must stay untouched.
+  const guard = mkdtempSync(path.join(tmpdir(), 'sc-scan-guard-'));
+  const index = path.join(guard, 'index');
+  writeFileSync(index, 'sentinel');
+  const saved = process.env.GIT_INDEX_FILE;
+  process.env.GIT_INDEX_FILE = index;
+  try {
+    assert.equal(scratchEnv().GIT_INDEX_FILE, undefined);
+    assert.equal(prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/provider.ts': 'provider.adds-field.txt' }), false);
+    assert.equal(readFileSync(index, 'utf-8'), 'sentinel', 'the inherited index file must not be written');
+  } finally {
+    if (saved === undefined) delete process.env.GIT_INDEX_FILE; else process.env.GIT_INDEX_FILE = saved;
+    rmSync(guard, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(!bashAndGit)('security-scan: on PRs, unrelated edits near egress and a local summary write pass', () => {

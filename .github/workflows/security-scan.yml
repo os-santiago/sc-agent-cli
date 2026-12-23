@@ -1,0 +1,307 @@
+name: Security Vulnerability Scanning
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Run daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  # Manual trigger so scan-range fixes can be verified on demand without
+  # waiting for the daily cron (#535).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  dependency-scan:
+    name: Dependency Vulnerability Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Gate: fails the job on high/critical advisories. Moderate/low stay
+      # visible in the job output and JSON report but do not block CI.
+      - name: Run npm audit
+        run: npm audit --audit-level=high
+
+      - name: Generate audit report
+        if: always()
+        run: npm audit --json > npm-audit.json || true
+
+      - name: Upload audit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-audit-report
+          path: npm-audit.json
+
+  codeql-analysis:
+    name: CodeQL Security Analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          languages: javascript-typescript
+          queries: security-extended,security-and-quality
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          category: "/language:javascript-typescript"
+
+  malware-scan:
+    name: Malware & Backdoor Detection
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # needed for the base diff on pull_request
+
+      - name: Scan for suspicious patterns
+        run: |
+          echo "🔍 Scanning for malicious patterns..."
+
+          # On PRs, scan only lines ADDED by the change — same convention as
+          # pr-security-checks.yml's backdoor-detection job. Whole-repo greps
+          # flag pre-existing legitimate identifiers (`untracked`,
+          # `token-tracker`, `track()` socket bookkeeping) on every PR.
+          # push/schedule still scan the full tree.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            SCAN_INPUT=$(git diff -U0 origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.js' | grep '^+' | grep -v '^+++' | grep -vE '^\+\s*(//|\*|/\*)' || true)
+            # The telemetry-near-egress window also needs the unchanged lines
+            # around each change: an added `telemetry` field next to an
+            # existing fetch is egress too. -U3 matches the 3-line window;
+            # hunks are kept apart by their @@ lines, and removed lines are
+            # dropped so the window sees the new file.
+            WINDOW_INPUT=$(git diff -U3 origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.js' | grep -E '^([+ ]|@@)' | grep -v '^+++' | sed -E 's/^@@.*/@@/; s/^[+ ]//' | grep -vE '^\s*(//|\*|/\*)' || true)
+            SCOPE_DESC="added lines"
+          else
+            SCAN_INPUT=$(cat $(find src/ -name '*.ts' -o -name '*.js') 2>/dev/null || true)
+            WINDOW_INPUT="${SCAN_INPUT}"
+            SCOPE_DESC="full tree"
+          fi
+          echo "Scan scope: ${SCOPE_DESC}"
+          scan_grep() { echo "${SCAN_INPUT}" | grep -n -E "$1"; }
+
+          # Check for tracking/telemetry that sends data off the machine
+          # (SECURITY.md "Tracking & Telemetry"). Concrete indicators only —
+          # bare `track` matched `token-tracker`, `untracked` and `track()`
+          # socket bookkeeping. A line is flagged when:
+          #   1. TRACKING_RE matches it: analytics/tracking SDKs and beacons
+          #      or any @opentelemetry/ package (always egress), a telemetry
+          #      endpoint/collector/host/URL/DSN/server/addr/port setting, or
+          #      a URL whose address names telemetry; or
+          #   2. it contains the word telemetry (TELEMETRY_WORD_RE) within 3
+          #      lines of a network egress call (EGRESS_RE: fetch, axios,
+          #      net./dgram, http(s).request/get/post, network modules imported
+          #      or required with or without node:, got/ky/superagent/needle/
+          #      request clients, curl/wget/ncat/socat, dns., /dev/tcp,
+          #      XMLHttpRequest, WebSocket, undici, socket connect, host:port
+          #      literals). The window also catches calls split across lines,
+          #      and on PRs it includes the unchanged lines around each change
+          #      (WINDOW_INPUT). Bare URL literals are not calls (test/config
+          #      base URLs), so they are not in EGRESS_RE.
+          # A content-free local run summary written to a descriptor the
+          # launcher provides (`--telemetry-fd`, #643) has no egress and is
+          # allowed. Positive/negative fixtures: test/fixtures/security-scan/,
+          # run through grep -E by src/security-scan-workflow.test.ts.
+          TRACKING_RE='(analytics|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry|@opentelemetry/|[Oo][Tt][Ll][Pp][A-Za-z]*Exporter)|([Tt]elemetry|TELEMETRY)_?([Ee]ndpoint|ENDPOINT|[Cc]ollector|COLLECTOR|[Ii]ngest|INGEST|[Hh]ost|HOST|[Uu]rl|URL|[Dd]sn|DSN|[Ss]erver|SERVER|[Aa]ddr|ADDR|[Pp]ort|PORT)|https?://[A-Za-z0-9.:/_-]*([Tt]elemetry|TELEMETRY)'
+          TELEMETRY_WORD_RE='([Tt]elemetry|TELEMETRY)'
+          EGRESS_RE='(\bfetch\b|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|http2|net|dgram|tls|dns)|(\bfrom|\brequire\(|\bimport\()\s*.(https?|http2|net|dgram|tls|dns|got|ky|superagent|needle|request|node-fetch|ws)[^A-Za-z0-9_/-]|\b(got|ky|superagent|needle)\b(\.[A-Za-z]+)?\s*\(|\brequest\(|\b(curl|wget|ncat|socat)\b|\bdns\.|/dev/(tcp|udp)/|XMLHttpRequest|WebSocket|undici|\.connect\(|[A-Za-z][A-Za-z0-9.-]*:[0-9]{2,5}\b)'
+          telemetry_near_egress() { echo "${WINDOW_INPUT}" | grep -E -C3 "$EGRESS_RE" | grep -n -E "$TELEMETRY_WORD_RE"; }
+          if scan_grep "$TRACKING_RE" || telemetry_near_egress; then
+            echo "⚠️  WARNING: Potential tracking code detected"
+            exit 1
+          fi
+
+          # Check for data exfiltration patterns. Word boundaries keep
+          # substring false positives out (requestPermission, 'web_fetch',
+          # fetchByUrl); real fetch/axios/request/http.get/http.post calls
+          # with a URL literal still match.
+          if scan_grep "\\b(fetch|axios|request|http\.get|http\.post)\\b.*http(s)?://" | grep -v "api.openai.com" | grep -v "integrate.api.nvidia.com" | grep -v "api.anthropic.com"; then
+            echo "⚠️  WARNING: Suspicious HTTP requests detected"
+            exit 1
+          fi
+
+          # Check for base64 encoded strings (potential obfuscation)
+          if scan_grep "atob|btoa|Buffer\.from.*base64"; then
+            echo "⚠️  WARNING: Base64 encoding/decoding detected (potential obfuscation)"
+            scan_grep "atob|btoa|Buffer\.from.*base64"
+            exit 1
+          fi
+
+          # Check for eval() usage
+          if scan_grep "eval\("; then
+            echo "⚠️  WARNING: eval() usage detected (security risk)"
+            scan_grep "eval\("
+            exit 1
+          fi
+
+          # Check for credential harvesting patterns
+          if scan_grep "(password|token|secret|key|credential).*=.*process\.env" | grep -E "(send|post|fetch|upload)"; then
+            echo "⚠️  WARNING: Potential credential exfiltration detected"
+            exit 1
+          fi
+
+          # Check for crypto mining patterns
+          if scan_grep "(crypto.?miner|coinhive|monero|bitcoin|mining.?pool)"; then
+            echo "⚠️  WARNING: Cryptocurrency mining code detected"
+            exit 1
+          fi
+
+          echo "✅ No suspicious patterns detected"
+
+  secret-scan:
+    name: Secret Scanning
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # Full history for comprehensive scan
+
+      # base/head are intentionally unset: with no explicit range the action
+      # derives it from the event — push scans github.event.before..after
+      # (empty base → full history when `before` is the zero SHA), pull_request
+      # scans base.sha..head.sha, and schedule/workflow_dispatch scan the full
+      # repository. The old `base: main`/`head: HEAD` resolved to the same
+      # commit on push and scheduled runs, failing with "BASE and HEAD commits
+      # are the same" (#535).
+      - name: TruffleHog Secret Scan
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71  # v3.100.1
+        with:
+          path: ./
+          extra_args: --debug --only-verified
+
+  supply-chain-security:
+    name: Supply Chain Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Check for dependency confusion
+        run: |
+          echo "🔍 Checking for dependency confusion attacks..."
+
+          # Validate declared dependency entries: npm package names must be
+          # lowercase/URL-safe, and every version spec must resolve through the
+          # registry (semver range). Anything else — uppercase names, git/http/
+          # file/workspace specs, or owner/repo shorthand — is flagged for
+          # manual review as a dependency-confusion / integrity risk.
+          node <<'EOF'
+          const fs = require('node:fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+          const NON_REGISTRY = /^(?:git\+|https?:|file:|link:|workspace:|github:|[\w.-]+\/[\w.-]+)/;
+          const groups = ['dependencies', 'devDependencies', 'optionalDependencies'];
+          const findings = [];
+          for (const group of groups) {
+            for (const [name, spec] of Object.entries(pkg[group] || {})) {
+              if (!NAME_RE.test(name)) {
+                findings.push(`${group}.${name}: invalid package name (uppercase/illegal chars)`);
+              }
+              if (NON_REGISTRY.test(String(spec))) {
+                findings.push(`${group}.${name}: non-registry source "${spec}"`);
+              }
+            }
+          }
+          if (findings.length) {
+            console.error('⚠️  Suspicious dependency entries detected:');
+            findings.forEach(f => console.error(` - ${f}`));
+            process.exit(1);
+          }
+          const total = groups.reduce((n, g) => n + Object.keys(pkg[g] || {}).length, 0);
+          console.log(`✅ ${total} dependency entries verified (registry sources, valid names)`);
+          EOF
+
+      - name: Check package integrity
+        run: |
+          npm ci
+          npm ls --all
+
+  license-compliance:
+    name: License Compliance Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check licenses
+        run: |
+          npx license-checker --summary
+
+          # Fail on GPL licenses (copyleft)
+          if npx license-checker --json | grep -E "GPL"; then
+            echo "⚠️  WARNING: GPL licensed dependencies detected"
+            npx license-checker --json | grep -B 5 "GPL"
+            exit 1
+          fi
+
+  static-analysis:
+    name: Static Code Analysis (Bandit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run ESLint security rules
+        run: |
+          npm ci
+          npx eslint --ext .ts,.js src/ --max-warnings=0 || true
+
+      - name: Check for hardcoded secrets
+        run: |
+          # Check for potential hardcoded API keys
+          if grep -r -E "(api.?key|secret.?key|password|token).*=.*['\"][a-zA-Z0-9]{20,}" --include="*.ts" --include="*.js" src/; then
+            echo "⚠️  WARNING: Potential hardcoded secrets detected"
+            grep -r -n -E "(api.?key|secret.?key|password|token).*=.*['\"][a-zA-Z0-9]{20,}" --include="*.ts" --include="*.js" src/
+            exit 1
+          fi
+          echo "✅ No hardcoded secrets detected"
