@@ -155,7 +155,11 @@ function trackingPattern(yaml: string): string {
   return m[1];
 }
 
-const grepAvailable = spawnSync('grep', ['--version'], { encoding: 'utf-8' }).status === 0;
+// The malware-scan job runs GNU grep on ubuntu-latest. Windows runners only
+// have Git-for-Windows' MSYS grep, whose argv conversion mangles the ERE, so
+// the oracle runs on POSIX hosts (Linux and macOS CI legs) only.
+const grepAvailable = process.platform !== 'win32'
+  && spawnSync('grep', ['--version'], { encoding: 'utf-8' }).status === 0;
 
 function grepMatches(pattern: string, line: string): boolean {
   const r = spawnSync('grep', ['-E', pattern], { input: `${line}\n`, encoding: 'utf-8' });
