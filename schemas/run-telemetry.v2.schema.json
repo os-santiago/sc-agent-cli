@@ -59,7 +59,7 @@
       "enum": ["success", "no_changes", "not_actionable", "budget_exceeded", "livelock", "provider_error", "provider_exhausted", "auth_error", "error", "interrupted"],
       "description": "Derived from exitCode per docs/exit-codes.md: 0, 10, 11, 22, 23, 20, 24, 21, 130/143; anything else is error."
     },
-    "budgetKind": { "enum": ["steps", "seconds", "tokens", "none"], "description": "Which budget stopped the run; none unless exitKind is budget_exceeded." },
+    "budgetKind": { "enum": ["steps", "seconds", "tokens", "none"], "description": "Which budget stopped the run. none unless exitKind is budget_exceeded, and also none on a budget exit whose budget was not recorded (never guessed)." },
     "noChangeCause": {
       "enum": ["not_actionable", "blocked", "review_completed", "explicit_verdict", "writes_refused", "writes_failed", "no_write_attempted", null],
       "description": "Set only when exitKind is no_changes or not_actionable."
@@ -116,10 +116,10 @@
         "refused": { "$ref": "#/definitions/count", "description": "Calls refused by policy: permission/deny rules, workspace boundary, read-only phase, git-mutation blocks, sandbox." },
         "byTool": {
           "type": "object",
-          "maxProperties": 50,
-          "propertyNames": { "pattern": "^([A-Za-z][A-Za-z0-9_.-]{0,63}|_unknown|_other)$" },
+          "maxProperties": 51,
+          "propertyNames": { "pattern": "^((?!mcp__)[A-Za-z][A-Za-z0-9_.-]{0,63}|_unknown|_other|_mcp)$" },
           "additionalProperties": { "$ref": "#/definitions/toolCounts" },
-          "description": "Registered tool names only; unregistered names fold into _unknown and names beyond the first 48 into _other."
+          "description": "Registered built-in or plugin tool names only. Unregistered names fold into _unknown, every MCP tool (mcp__<server>__<tool>) into _mcp, and names beyond the first 48 into _other."
         }
       }
     },

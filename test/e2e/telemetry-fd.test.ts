@@ -10,8 +10,21 @@
 
 import { afterEach, beforeAll, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Ajv from 'ajv';
@@ -348,7 +361,13 @@ describe('--telemetry-fd: launcher-owned descriptor tolerance', () => {
     assert.equal(r.telemetryRaw, '');
   });
 
-  linux('tool child processes cannot write to the descriptor (close-on-exec copy)', async () => {
+  // Tool children do not inherit descriptor 3. This holds even without scc's
+  // reopen: Node already marks inherited descriptors close-on-exec, and a
+  // stdio 'pipe' is a socketpair, which the reopen keeps as is. The reopen
+  // itself is covered by the real-FIFO tests below. Same-uid code can still
+  // reach the descriptor through /proc (see the trust model in
+  // docs/non-interactive-mode.md); this only checks inheritance.
+  linux('tool children do not inherit descriptor 3', async () => {
     const r = await chat(
       [
         { kind: 'message', toolCalls: [{ name: 'run_shell', arguments: { command: 'echo FORGED_TELEMETRY >&3; echo done' } }] },
@@ -361,6 +380,245 @@ describe('--telemetry-fd: launcher-owned descriptor tolerance', () => {
     assert.equal(r.code, 0, describeFdRun(r));
     assert.doesNotMatch(r.telemetryRaw, /FORGED_TELEMETRY/);
     telemetryOf(r);
+  });
+});
+
+// A real FIFO as descriptor 3: the shape a launcher gets from os.pipe() or
+// mkfifo, and the one the Linux non-blocking reopen applies to. (A stdio
+// 'pipe' is a socketpair and is kept as is.)
+interface Fifo { path: string; readFd: number; writeFd: number; dispose: () => void }
+
+function makeFifo(): Fifo {
+  const dir = mkdtempSync(join(tmpdir(), 'sc-telemetry-fifo-'));
+  const path = join(dir, 'telemetry.fifo');
+  const made = spawnSync('mkfifo', [path]);
+  assert.equal(made.status, 0, `mkfifo failed: ${made.stderr}`);
+  const readFd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  const writeFd = openSync(path, fsConstants.O_WRONLY);
+  let open = [readFd, writeFd];
+  return {
+    path,
+    readFd,
+    writeFd,
+    dispose: () => {
+      for (const fd of open) { try { closeSync(fd); } catch { /* already closed */ } }
+      open = [];
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+/** Read whatever is available without blocking; '' when the FIFO is empty. */
+function drainFifo(fd: number): { data: Buffer; eof: boolean } {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.alloc(65536);
+  for (;;) {
+    let n: number;
+    try {
+      n = readSync(fd, buf, 0, buf.length, null);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EAGAIN') return { data: Buffer.concat(chunks), eof: false };
+      throw err;
+    }
+    if (n === 0) return { data: Buffer.concat(chunks), eof: true };
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+}
+
+/** Fill the FIFO until a non-blocking write fails with EAGAIN; returns the bytes written. */
+function fillFifo(path: string): number {
+  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+  let total = 0;
+  try {
+    for (const size of [65536, 4096, 1]) {
+      const chunk = Buffer.alloc(size, 0x2e);
+      for (;;) {
+        try {
+          total += writeSync(fd, chunk);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EAGAIN') break;
+          throw err;
+        }
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return total;
+}
+
+/**
+ * Spawn the bin with the FIFO's write end as descriptor 3. The test keeps
+ * the read end; `startReadingAt` delays reading until the given promise
+ * settles (used to keep the FIFO full while scc writes).
+ */
+function runWithFifo(opts: {
+  args: string[];
+  cwd: string;
+  env: Record<string, string | undefined>;
+  fifo: Fifo;
+  onSpawn?: (child: ChildProcess, out: { stdout: () => string }) => void;
+  startReadingAt?: (out: { stdout: () => string }) => Promise<void>;
+}): Promise<FdRun & { raw: Buffer }> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [CLI_BIN, ...opts.args], {
+      cwd: opts.cwd,
+      env: cleanEnv(opts.env),
+      stdio: ['pipe', 'pipe', 'pipe', opts.fifo.writeFd],
+    });
+    // Only the child holds a write end now, so EOF follows its exit.
+    closeSync(opts.fifo.writeFd);
+    let stdout = '';
+    let stderr = '';
+    const out = { stdout: () => stdout };
+    child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+    child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+    const chunks: Buffer[] = [];
+    let reading = opts.startReadingAt === undefined;
+    void opts.startReadingAt?.(out).then(() => { reading = true; });
+    let closed: { code: number | null; signal: string | null } | null = null;
+    const poll = setInterval(() => {
+      if (!reading) return;
+      const { data, eof } = drainFifo(opts.fifo.readFd);
+      if (data.length > 0) chunks.push(data);
+      if (eof && closed) finish();
+    }, 20);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    const finish = (): void => {
+      clearInterval(poll);
+      clearTimeout(timer);
+      const raw = Buffer.concat(chunks);
+      resolvePromise({ ...closed!, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw: raw.toString('utf8'), raw });
+    };
+    child.on('error', reject);
+    child.on('close', (code, signal) => { closed = { code, signal }; reading = true; });
+    opts.onSpawn?.(child, out);
+    child.stdin!.end();
+  });
+}
+
+/** Descriptors of `pid` that refer to `path`, with their fdinfo flags. */
+function descriptorsOn(pid: number, path: string): Array<{ fd: number; flags: number }> {
+  const found: Array<{ fd: number; flags: number }> = [];
+  for (const name of readdirSync(`/proc/${pid}/fd`)) {
+    let target: string;
+    try { target = readlinkSync(`/proc/${pid}/fd/${name}`); } catch { continue; }
+    if (target !== path) continue;
+    const info = readFileSync(`/proc/${pid}/fdinfo/${name}`, 'utf-8');
+    const m = /^flags:\s*([0-7]+)$/m.exec(info);
+    found.push({ fd: Number(name), flags: m ? parseInt(m[1], 8) : 0 });
+  }
+  return found;
+}
+
+describe('--telemetry-fd: a real FIFO (Linux)', () => {
+  linux('the inherited FIFO is replaced by a non-blocking close-on-exec copy', async () => {
+    const fifo = makeFifo();
+    cleanups.push(fifo.dispose);
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.', delayMs: 1500 }]);
+    let seen: Array<{ fd: number; flags: number }> = [];
+    const r = await runWithFifo({
+      args: ['chat', ...BATCH],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl }),
+      fifo,
+      onSpawn: (child) => {
+        void (async () => {
+          const deadline = Date.now() + 10_000;
+          while (!provider.requests.some((q) => q.url.endsWith('/chat/completions'))) {
+            if (Date.now() > deadline) return;
+            await new Promise((res) => setTimeout(res, 25));
+          }
+          // The request is in flight (the reply is delayed): inspect scc's table.
+          seen = descriptorsOn(child.pid!, fifo.path);
+        })();
+      },
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.equal(seen.length, 1, `expected one descriptor on the FIFO, saw ${JSON.stringify(seen)}`);
+    assert.notEqual(seen[0].fd, 3, 'the inherited descriptor number is closed');
+    assert.ok(seen[0].flags & fsConstants.O_NONBLOCK, `copy must be O_NONBLOCK (flags ${seen[0].flags.toString(8)})`);
+    assert.ok(seen[0].flags & 0o2000000, `copy must be O_CLOEXEC (flags ${seen[0].flags.toString(8)})`);
+    assert.equal(telemetryOf(r).exitKind, 'no_changes');
+  });
+
+  linux('a full FIFO is retried until the reader drains it (EAGAIN), and the line arrives whole', async () => {
+    const fifo = makeFifo();
+    cleanups.push(fifo.dispose);
+    const filled = fillFifo(fifo.path);
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    const r = await runWithFifo({
+      args: ['chat', ...BATCH],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl }),
+      fifo,
+      // The manifest is printed just before exit; scc's write then meets a
+      // full FIFO. Start draining shortly after, inside the ~1 s retry window.
+      startReadingAt: async (out) => {
+        const deadline = Date.now() + 20_000;
+        while (!out.stdout().includes('exit_reason') && Date.now() < deadline) {
+          await new Promise((res) => setTimeout(res, 10));
+        }
+        await new Promise((res) => setTimeout(res, 250));
+      },
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.doesNotMatch(r.stderr, /telemetry write .* failed/, describeFdRun(r));
+    assert.ok(r.raw.length > filled, 'the summary followed the filler');
+    const line = r.raw.subarray(filled).toString('utf8');
+    assert.ok(line.endsWith('\n'), 'the line is newline-terminated');
+    const t = telemetryOf({ ...r, telemetryRaw: line });
+    assert.equal(t.exitKind, 'no_changes');
+  });
+});
+
+describe('--telemetry-fd: bounds and early signals', () => {
+  test('more than 128 model calls: per-step records are capped and the line stays within 32 KiB', async () => {
+    const calls = 140;
+    const r = await chat(
+      (_req, i) => i < calls - 1
+        ? { kind: 'message', toolCalls: [{ name: 'read_file', arguments: { path: 'prompt.md' } }] }
+        : { kind: 'message', content: 'Done.' },
+      BATCH,
+      { prompt: 'Read prompt.md repeatedly.', env: { SC_MAX_ITERATIONS: String(calls + 10) } },
+    );
+    const t = telemetryOf(r);
+    assert.ok(t.stepCount > 128, `expected more than 128 model calls, got ${t.stepCount}\n${describeFdRun(r)}`);
+    assert.equal(t.steps.length, 128);
+    assert.equal((t as unknown as { stepsDropped: number }).stepsDropped, t.stepCount - 128);
+    assert.ok(Buffer.byteLength(r.telemetryRaw) <= TELEMETRY_MAX_BYTES);
+  });
+
+  posix('SIGTERM while an MCP server is still starting → exit 143 and one summary (runStarted false)', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: 'never reached' }]);
+    const confDir = mkdtempSync(join(tmpdir(), 'sc-telemetry-mcp-'));
+    cleanups.push(() => rmSync(confDir, { recursive: true, force: true }));
+    const marker = join(confDir, 'mcp-started');
+    // A server that never answers initialize, and exits when scc goes away.
+    const server = `require('fs').writeFileSync(${JSON.stringify(marker)}, '1'); process.stdin.on('end', () => process.exit(0)); process.stdin.resume();`;
+    const configPath = join(confDir, 'config.json');
+    await writeFile(configPath, JSON.stringify({ mcp: { servers: { slow: { command: process.execPath, args: ['-e', server] } } } }));
+    let child: ChildProcess | undefined;
+    const pending = runWithFd({
+      args: ['chat', ...BATCH],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl, SC_CONFIG_PATH: configPath }),
+      onSpawn: (c) => { child = c; },
+    });
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(marker)) {
+      if (Date.now() > deadline) throw new Error('the MCP server never started');
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    child!.kill('SIGTERM');
+    const r = await pending;
+    assert.equal(r.code, 143, describeFdRun(r));
+    assert.equal(r.signal, null, 'scc exits 143 instead of dying by the signal');
+    const t = telemetryOf(r);
+    assert.equal(t.exitKind, 'interrupted');
+    assert.equal(t.signal, 'SIGTERM');
+    assert.equal(t.runStarted, false);
+    assert.equal(provider.requests.filter((q) => q.url.endsWith('/chat/completions')).length, 0);
   });
 });
 

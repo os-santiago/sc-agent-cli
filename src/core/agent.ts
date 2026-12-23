@@ -683,7 +683,12 @@ export class Agent {
         // Refuse an oversized reviewer batch as a whole before any dispatch.
         if (boundedReviewer && this.options.maxSteps
           && response.tool_calls.length > this.options.maxSteps - this._toolRunCount) {
-          budgetExceeded = this._budgetExceeded = 'steps';
+          // Time and tokens take precedence here too: the model call that
+          // produced this batch may itself have exhausted them.
+          budgetExceeded = this._budgetExceeded =
+            this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000 ? 'seconds'
+            : this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens ? 'tokens'
+            : 'steps';
           break;
         }
         consecutiveNoToolResponses = 0;

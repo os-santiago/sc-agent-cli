@@ -130,7 +130,7 @@ sc -yq "run npm test and report results"
 | `-yq` | Combined: auto-approve + quiet | Fully automated scripts |
 | `--output-format json` | Emit *only* the JSON run manifest on stdout | Machine consumers (CI workers, dashboards) |
 | `--summary-file <path>` / `--output-file <path>` | Also write the manifest to a file | Artifact collection, cost accounting |
-| `--telemetry-fd <n>` | Write the content-free run summary v2 to a launcher-owned descriptor on exit (env: `SC_TELEMETRY_FD`) | Engine performance metrics that the run itself cannot overwrite |
+| `--telemetry-fd <n>` | Write the content-free run summary v2 to a launcher-owned descriptor on exit (env: `SC_TELEMETRY_FD`) | Engine performance metrics for evaluation (an unauthenticated self-report, never a gate) |
 | `--devcontainer` | Run the agent inside the repo `.devcontainer` image | CI/prod parity, toolchain drift prevention |
 | `--role <planner\|executor\|reviewer>` | Pin the headless run to a single orchestration phase (env: `SC_ROLE`) | Running one pipeline step under a role-specific model |
 
@@ -200,8 +200,9 @@ path (success, a budget stop, livelock, no changes, a provider, auth or usage
 error, or `SIGINT`/`SIGTERM`), it writes exactly one JSON line there. The line
 validates against
 [`schemas/run-telemetry.v2.schema.json`](../schemas/run-telemetry.v2.schema.json)
-(`schemaVersion: 2`). Unlike the run manifest, it never touches the workspace,
-so code that the run executes cannot overwrite it.
+(`schemaVersion: 2`). Unlike the run manifest, it never touches the workspace.
+It is still an unauthenticated self-report: see the trust model and consumer
+contract below.
 
 ```bash
 scc chat -yq --prompt-file task.md --telemetry-fd 3 3>telemetry.jsonl
@@ -210,10 +211,10 @@ scc chat -yq --prompt-file task.md --telemetry-fd 3 3>telemetry.jsonl
 | Field | Meaning |
 | --- | --- |
 | `exitCode`, `exitKind` | The real exit status and its kind (`success`, `no_changes`, `not_actionable`, `budget_exceeded`, `livelock`, `provider_error`, `provider_exhausted`, `auth_error`, `error`, `interrupted`) |
-| `budgetKind` | `steps`, `seconds` or `tokens` on exit 22, else `none`; exit 22 alone does not say which budget fired |
+| `budgetKind` | `steps`, `seconds` or `tokens` on exit 22, else `none`; exit 22 alone does not say which budget fired. `none` on exit 22 means the budget was not recorded |
 | `noChangeCause` | On exit 10/11: `not_actionable`, `blocked`, `review_completed`, `explicit_verdict`, `writes_refused`, `writes_failed` or `no_write_attempted` |
 | `errorClass`, `signal`, `runStarted` | Closed error class (failover class, `empty_response`, `auth`), the signal on 130/143, and whether the agent loop started |
-| `tools.byTool` | Per registered tool: `ok`, `error` and `refused` counts (unregistered names count under `_unknown`) |
+| `tools.byTool` | Per registered tool: `ok`, `error` and `refused` counts. Unregistered names count under `_unknown`, every MCP tool under `_mcp`, and names beyond the first 48 under `_other` |
 | `refusedWrites` | Policy-refused calls that were workspace mutations |
 | `steps[]` | Per model call: `promptTokens`, `completionTokens`, `cachedTokens`, `usageReported`, `requestBytes`, `modelWaitMs`, `toolCalls`, `failed`; the first 128 calls (`stepsDropped` counts the rest, totals cover all) |
 | `tokens`, `requestBytes` | Totals; request bytes as `max`, `p50` and `total` |
@@ -232,9 +233,11 @@ Guarantees:
 - **Never fatal.** An invalid value, or a descriptor that is not open or
   fails to accept the write, is one stderr note; the run and its exit code
   are unchanged.
-- **Launcher-owned.** On Linux, scc tries at startup to replace an
-  inherited pipe or file descriptor with a private close-on-exec copy, so
-  tool child processes cannot write to it or hold it open after scc exits.
+- **Launcher-owned, not tamper-proof.** On Linux, scc tries at startup to
+  replace an inherited pipe or file descriptor with a private non-blocking,
+  close-on-exec copy. The final write then cannot block exit, and tool
+  children do not inherit the descriptor by accident. It is not a security
+  boundary (see the trust model below).
   - A read-only descriptor is never made writable.
   - A socket, or a file whose copy fails, is kept as inherited.
   - A pipe that cannot be reopened non-blocking is skipped with a stderr
@@ -245,6 +248,33 @@ Guarantees:
 - **Delegation.** With `--devcontainer`, a host process that delegates the
   run into the container writes no summary (record it as unavailable).
 - **Additive.** The stdout manifest and `--summary-file` keep their v1 shape.
+
+### Trust model
+
+Code running as the same uid as scc, which includes tool children inside the
+sandbox, can open `/proc/<scc pid>/fd/<n>` for reading and writing whatever
+mode the launcher chose. It can read, replace or append to the line. It can
+also hold the pipe open, for example after `setsid`, and delay the launcher's
+EOF well past scc's exit. The line is therefore an **unauthenticated
+self-report for evaluation only**.
+
+### Consumer contract
+
+A launcher that reads the summary must:
+
+1. **Read concurrently, with a deadline after exit.** Read the descriptor
+   while scc runs, and stop reading a bounded time after scc's own exit
+   (a held-open pipe must not stall the launcher).
+2. **Accept exactly one line.** Accept it only if it is a single
+   newline-terminated line of at most 32768 bytes that validates against the
+   schema. Treat anything else as tampered or unavailable: no line, a second
+   line, a missing trailing newline, an oversized or invalid line. A partial
+   line can also result from a reader that stays full for more than about a
+   second, or from `SIGKILL` mid-write.
+3. **Cross-check `exitCode`** against the exit status the launcher observed
+   from `wait`. A mismatch means the line is tampered or unavailable.
+4. **Never gate on it.** Use it for metrics and evaluation, never for merge,
+   release, security or pass/fail decisions.
 
 ---
 

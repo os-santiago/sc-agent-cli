@@ -39,6 +39,8 @@ const MAX_BYTE_SAMPLES = 4096;
 /** Tool-name buckets that never carry a model- or user-chosen string. */
 export const UNKNOWN_TOOL = '_unknown';
 export const OTHER_TOOL = '_other';
+/** Every MCP tool (`mcp__<server>__<tool>`): server and tool names come from config and remote servers. */
+export const MCP_TOOL = '_mcp';
 const TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 
 export type TelemetryExitKind =
@@ -278,8 +280,10 @@ export class RunTelemetry {
   }
 
   noteToolOutcome(rec: ToolOutcomeRecord): void {
-    let name = rec.tool !== null && TOOL_NAME_RE.test(rec.tool) ? rec.tool : UNKNOWN_TOOL;
-    if (!this.tools.has(name) && name !== UNKNOWN_TOOL && this.namedToolCount() >= TELEMETRY_MAX_TOOLS) {
+    let name = rec.tool === null || !TOOL_NAME_RE.test(rec.tool) ? UNKNOWN_TOOL
+      : rec.tool.startsWith('mcp__') ? MCP_TOOL
+      : rec.tool;
+    if (!this.tools.has(name) && name !== UNKNOWN_TOOL && name !== MCP_TOOL && this.namedToolCount() >= TELEMETRY_MAX_TOOLS) {
       name = OTHER_TOOL;
     }
     const counts = this.tools.get(name) ?? { ok: 0, error: 0, refused: 0 };
@@ -297,7 +301,7 @@ export class RunTelemetry {
 
   private namedToolCount(): number {
     let n = 0;
-    for (const key of this.tools.keys()) if (key !== UNKNOWN_TOOL && key !== OTHER_TOOL) n++;
+    for (const key of this.tools.keys()) if (key !== UNKNOWN_TOOL && key !== OTHER_TOOL && key !== MCP_TOOL) n++;
     return n;
   }
 
@@ -408,7 +412,8 @@ export function buildTelemetrySummary(input: BuildTelemetryInput): TelemetrySumm
   const outcome = input.outcome ?? {};
   const budget = outcome.budgetKind;
   const budgetKind: TelemetryBudgetKind = exitKind === 'budget_exceeded'
-    ? (budget === 'steps' || budget === 'seconds' || budget === 'tokens' ? budget : 'steps')
+    // An unrecorded budget is reported as unknown (none), never guessed.
+    ? (budget === 'steps' || budget === 'seconds' || budget === 'tokens' ? budget : 'none')
     : 'none';
   const noChangeCause = exitKind === 'no_changes' || exitKind === 'not_actionable'
     ? outcome.noChangeCause ?? null
@@ -590,11 +595,24 @@ function linuxAccessMode(fd: number): 'read' | 'write' | 'readwrite' | null {
 }
 
 /**
- * On Linux, try to swap the inherited descriptor for a private close-on-exec
- * one that refers to the same pipe/file (via /proc/self/fd), then close the
- * inherited number. Children spawned by tools (run_shell, MCP servers) then
- * neither inherit the launcher's descriptor — they cannot forge telemetry —
- * nor hold the pipe open past scc's own exit.
+ * On Linux, swap the inherited descriptor for a private copy that refers to
+ * the same pipe/file (reopened via /proc/self/fd), then close the inherited
+ * number.
+ *
+ * What this buys:
+ * - Pipes are reopened O_NONBLOCK, so the final write can never block exit.
+ *   This is the main value of the swap.
+ * - The copy is close-on-exec, and the inherited number is closed, so tool
+ *   children do not inherit the descriptor by accident. Node 24 already marks
+ *   inherited descriptors close-on-exec at startup.
+ *
+ * What it does NOT buy (trust model): code running as the same uid, such as
+ * tool children in the sandbox, can still open `/proc/<scc pid>/fd/<n>` for
+ * read or write whatever the original mode. It can read, replace, or append
+ * to the line, or hold the pipe open and delay the launcher's EOF (for
+ * example after setsid, once scc has exited). The line is an unauthenticated
+ * self-report for evaluation only. Consumers must follow the contract in
+ * docs/non-interactive-mode.md and never use it for gating.
  *
  * - A read-only descriptor is never upgraded to a writable one: it is kept
  *   as is, so the write fails and is reported.
@@ -637,7 +655,12 @@ function sleepMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Synchronous bounded write; tolerates partial writes and EAGAIN for ~1s. */
+/**
+ * Synchronous bounded write; tolerates partial writes and EAGAIN for ~1s.
+ * If the reader stays full past that, or the process is killed mid-write, a
+ * partial line can reach the descriptor. Consumers must therefore require the
+ * trailing newline.
+ */
 function writeAll(fd: number, data: Buffer): void {
   let offset = 0;
   let retries = 0;
@@ -810,6 +833,19 @@ export function installTelemetrySink(
   process.once('exit', (code) => {
     sink.flush(typeof code === 'number' ? code : Number(process.exitCode ?? 0));
   });
+  // A signal that arrives before the session installs its own handlers
+  // (config load, MCP startup) would otherwise kill the process with no exit
+  // event and no summary. Exit 130/143 instead, so the 'exit' flush runs.
+  // Once another listener exists, the session owns the signal and this
+  // handler stands aside.
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    const onEarlySignal = (): void => {
+      if (process.listenerCount(signal) > 1) return;
+      sink.setOutcome({ signal });
+      process.exit(code);
+    };
+    process.on(signal, onEarlySignal);
+  }
   return sink;
 }
 

@@ -51,6 +51,17 @@ test('an oversized reviewer batch dispatches none of that batch',async()=>{
   await review(a);assert.equal(calls,2);assert.equal(a.getStats().toolRunCount,4);assert.equal(a.getStats().budgetExceeded,'steps');
 });
 
+for (const dimension of ['seconds','tokens'] as const) test(`an oversized reviewer batch reports the ${dimension} limit its model call exhausted`,async()=>{
+  const a=fixture(6);let now=Date.now();vi.spyOn(Date,'now').mockImplementation(()=>now);
+  if(dimension==='seconds')a.options.maxSeconds=10;else a.options.maxTotalTokens=1_000_000;
+  let calls=0;
+  vi.spyOn(a.provider,'chatCompletion').mockImplementation(async()=>{
+    calls++;if(calls===2){if(dimension==='seconds')now+=11000;else a.tokenTracker.addInput(1_000_001);}
+    return reads();
+  });
+  await review(a);assert.equal(calls,2);assert.equal(a.getStats().toolRunCount,4);assert.equal(a.getStats().budgetExceeded,dimension);
+});
+
 test('model iteration cap leaves no opportunity to reuse an earlier verdict',async()=>{
   vi.stubEnv('SC_MAX_ITERATIONS','2');const a=fixture();let calls=0;
   vi.spyOn(a.provider,'chatCompletion').mockImplementation(async()=>{calls++;return {...reads(),content:'VERDICT: approve'};});

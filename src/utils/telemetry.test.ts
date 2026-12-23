@@ -15,6 +15,7 @@ import {
   TELEMETRY_MAX_BYTES,
   TELEMETRY_MAX_STEPS,
   TELEMETRY_MAX_TOOLS,
+  MCP_TOOL,
   TelemetrySink,
   UNKNOWN_TOOL,
   buildTelemetrySummary,
@@ -119,7 +120,8 @@ describe('exit paths — every documented exit writes a schema-valid summary', (
     assert.equal(summaryFor(1, { errorClass: '/home/user/secret path' }).errorClass, null);
     assert.equal(summaryFor(130).signal, 'SIGINT');
     assert.equal(summaryFor(143).signal, 'SIGTERM');
-    assert.equal(summaryFor(22).budgetKind, 'steps');
+    // An unrecorded budget is unknown, never guessed as steps.
+    assert.equal(summaryFor(22).budgetKind, 'none');
   });
 
   test('exit code mapping follows docs/exit-codes.md', () => {
@@ -187,11 +189,22 @@ describe('collector', () => {
     t.noteToolOutcome({ tool: null, outcome: 'error', mutating: false });
     t.noteToolOutcome({ tool: '../../etc/passwd', outcome: 'error', mutating: false });
     t.noteToolOutcome({ tool: 'x'.repeat(80), outcome: 'error', mutating: false });
-    for (let i = 0; i < TELEMETRY_MAX_TOOLS + 5; i++) t.noteToolOutcome({ tool: `mcp__srv__t${i}`, outcome: 'ok', mutating: false });
+    for (let i = 0; i < TELEMETRY_MAX_TOOLS + 5; i++) t.noteToolOutcome({ tool: `plugin_t${i}`, outcome: 'ok', mutating: false });
     const { byTool } = t.snapshot().tools;
     assert.equal(byTool[UNKNOWN_TOOL].error, 3);
     assert.equal(byTool[OTHER_TOOL].ok, 5);
     assert.equal(Object.keys(byTool).length, TELEMETRY_MAX_TOOLS + 2);
+  });
+
+  test('every MCP tool folds into _mcp, without its server or tool name', () => {
+    const t = new RunTelemetry();
+    for (let i = 0; i < TELEMETRY_MAX_TOOLS + 5; i++) t.noteToolOutcome({ tool: `mcp__privatesrv__t${i}`, outcome: 'ok', mutating: false });
+    t.noteToolOutcome({ tool: 'mcp__privatesrv__write', outcome: 'refused', mutating: true });
+    t.noteToolOutcome({ tool: 'read_file', outcome: 'ok', mutating: false });
+    const { byTool } = t.snapshot().tools;
+    assert.deepEqual(byTool[MCP_TOOL], { ok: TELEMETRY_MAX_TOOLS + 5, error: 0, refused: 1 });
+    assert.deepEqual(Object.keys(byTool).sort(), [MCP_TOOL, 'read_file']);
+    assert.doesNotMatch(JSON.stringify(byTool), /privatesrv/);
   });
 
   test('step tool-call count can be amended for recovered calls', () => {
@@ -538,7 +551,8 @@ describe('schema file', () => {
   test('is a valid draft-07 schema whose bounds mirror the code', () => {
     assert.ok(new Ajv().validateSchema(schema), 'schema must be valid draft-07');
     assert.equal(schema.properties.steps.maxItems, TELEMETRY_MAX_STEPS);
-    assert.equal(schema.properties.tools.properties.byTool.maxProperties, TELEMETRY_MAX_TOOLS + 2);
+    // 48 named tools plus _unknown, _other and _mcp.
+    assert.equal(schema.properties.tools.properties.byTool.maxProperties, TELEMETRY_MAX_TOOLS + 3);
     assert.equal(schema.properties.schemaVersion.const, 2);
   });
 
@@ -548,5 +562,14 @@ describe('schema file', () => {
     const t = summaryFor(0);
     (t.tools.byTool as Record<string, unknown>)['../etc/passwd'] = { ok: 1, error: 0, refused: 0 };
     assert.equal(validate(t), false);
+  });
+
+  test('byTool accepts the _mcp bucket and rejects raw MCP tool names', () => {
+    const ok = summaryFor(0);
+    (ok.tools.byTool as Record<string, unknown>)[MCP_TOOL] = { ok: 1, error: 0, refused: 0 };
+    assert.equal(validate(ok), true, JSON.stringify(validate.errors));
+    const raw = summaryFor(0);
+    (raw.tools.byTool as Record<string, unknown>)['mcp__srv__tool'] = { ok: 1, error: 0, refused: 0 };
+    assert.equal(validate(raw), false);
   });
 });
