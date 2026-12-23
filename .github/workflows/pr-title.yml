@@ -9,8 +9,9 @@ name: PR Title
 #
 # Trade-off: the workflow definition now comes from the PR's merge commit, so
 # a PR could edit this file to weaken its own title check. That edit is
-# visible in the diff and /.github/workflows/ is CODEOWNERS-owned; see the PR
-# that introduced this trigger for the compensating controls. The job still
+# visible in the diff, and a change to /.github/workflows/ auto-requests
+# code-owner review, which the independent audit enforces. See the PR that
+# introduced this trigger for the compensating controls. The job still
 # never checks out or builds PR code — it reads the title from the payload.
 # Do not add a checkout step (#491).
 on:

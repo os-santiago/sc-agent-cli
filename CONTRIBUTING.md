@@ -186,8 +186,9 @@ local option (`sc profile use ollama`).
   blocks `pull_request_target` in public repositories by default) with a
   SHA-pinned `amannn/action-semantic-pull-request` and never checks out your
   code — the title alone is linted. Because the workflow file comes from the
-  PR, changes to `.github/workflows/` need code-owner review. Fix a red check by renaming the title,
-  not by pushing new commits.
+  PR, a change to `.github/workflows/` auto-requests code-owner review; the
+  independent audit enforces that review. Fix a red check by renaming the
+  title, not by pushing new commits.
 
 If your change legitimately needs a flagged pattern, expect to justify it in
 review — the scans are intentional.
