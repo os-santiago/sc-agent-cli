@@ -372,14 +372,14 @@ export class OpenAICompatibleProvider {
       verboseApiRequest(url, body);
 
       const requestStart = Date.now();
-      const payload = JSON.stringify(body);
-      this._lastRequestBytes = Buffer.byteLength(payload, 'utf8');
+      // #640: size accounting only — the outbound request below is unchanged.
+      this._lastRequestBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
       let response: Response;
       try {
         response = await fetch(url, {
           method: 'POST',
           headers,
-          body: payload,
+          body: JSON.stringify(body),
           signal: abortController.signal,
         });
       } finally {

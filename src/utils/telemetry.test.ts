@@ -3,7 +3,7 @@
 
 import { afterEach, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -358,6 +358,13 @@ describe('content-freedom property', () => {
   });
 });
 
+/** Whole contents of an open file descriptor, read from offset 0. */
+function readFd(fd: number): string {
+  const buf = Buffer.alloc(fstatSync(fd).size);
+  readSync(fd, buf, 0, buf.length, 0);
+  return buf.toString('utf-8');
+}
+
 describe('descriptor handling', () => {
   let dir: string;
   const opened: number[] = [];
@@ -417,8 +424,7 @@ describe('descriptor handling', () => {
 
   test('writes exactly one schema-valid line to an open descriptor', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
-    const file = join(dir, 'telemetry.jsonl');
-    const fd = openSync(file, 'w');
+    const fd = openSync(join(dir, 'telemetry.jsonl'), 'w+');
     opened.push(fd);
     const run = sampleRun();
     const sink = new TelemetrySink({ fd, version: '0.4.2', revision: () => SHA, privatize: false });
@@ -427,7 +433,7 @@ describe('descriptor handling', () => {
     sink.setOutcome({ budgetKind: null });
     assert.equal(sink.flush(22), true);
     assert.equal(sink.flush(22), false, 'second flush is a no-op');
-    const lines = readFileSync(file, 'utf-8').split('\n').filter(Boolean);
+    const lines = readFd(fd).split('\n').filter(Boolean);
     assert.equal(lines.length, 1);
     const parsed = JSON.parse(lines[0]) as TelemetrySummary;
     assertValid(parsed);
@@ -437,9 +443,8 @@ describe('descriptor handling', () => {
 
   test('a write failure is a stderr note, not an exception', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
-    const file = join(dir, 'ro.txt');
-    writeFileSync(file, '');
-    const fd = openSync(file, 'r');
+    // Any descriptor opened read-only refuses the write (EBADF).
+    const fd = openSync(SCHEMA_PATH, 'r');
     opened.push(fd);
     const notes: string[] = [];
     const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l), privatize: false });
@@ -457,14 +462,17 @@ describe('descriptor handling', () => {
 
   test.skipIf(process.platform !== 'linux')('linux: the inherited descriptor is swapped for a private copy', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
-    const file = join(dir, 'telemetry.jsonl');
-    const fd = openSync(file, 'w');
+    // The test keeps its own read descriptor; the launcher-side descriptor
+    // handed to the sink is a second open of the same file.
+    const reader = openSync(join(dir, 'telemetry.jsonl'), 'w+');
+    opened.push(reader);
+    const fd = openSync(`/proc/self/fd/${reader}`, 'w');
     opened.push(fd);
     writeSync(fd, 'launcher-header\n');
     const sink = new TelemetrySink({ fd });
     assert.throws(() => fstatSync(fd), /EBADF/, 'original descriptor number is closed');
     assert.equal(sink.flush(0), true);
-    const [header, line] = readFileSync(file, 'utf-8').split('\n');
+    const [header, line] = readFd(reader).split('\n');
     assert.equal(header, 'launcher-header', 'a file descriptor is appended to, never overwritten');
     assertValid(JSON.parse(line));
   });

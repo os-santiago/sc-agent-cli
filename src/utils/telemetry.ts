@@ -40,7 +40,6 @@ const MAX_BYTE_SAMPLES = 4096;
 export const UNKNOWN_TOOL = '_unknown';
 export const OTHER_TOOL = '_other';
 const TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
-const REWRITE_BUCKETS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10+'] as const;
 
 export type TelemetryExitKind =
   | 'success'
