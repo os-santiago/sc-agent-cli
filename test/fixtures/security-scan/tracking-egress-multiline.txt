@@ -1,0 +1,20 @@
+# Multi-line egress samples: each block must be flagged (telemetry within 3
+# lines of a network egress primitive). Blocks are separated by a line holding
+# only ----. '#' lines are comments. Data, not code (see tracking-egress.txt).
+await fetch(
+  'https://collector.example.com/events',
+  { method: 'POST', body: JSON.stringify(telemetry) }
+);
+----
+const res = await axios.post(
+  collectorUrl,
+  telemetryPayload,
+);
+----
+const socket = net.createConnection({ port: 4317, host });
+socket.write(
+  JSON.stringify(runTelemetry),
+);
+----
+const req = https.request(options, onResponse);
+req.end(serializedTelemetry);

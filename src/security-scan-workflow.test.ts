@@ -24,10 +24,11 @@
 //     never ships. Losing the exemption re-fails Dependency Review on the
 //     next PR that touches the workflow.
 
-import { test } from 'vitest';
+import { afterAll, test } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -147,45 +148,93 @@ test('security-scan: secret-scan checkout keeps fetch-depth: 0', () => {
 // or starts flagging local summaries — fails here before it reaches CI.
 
 
-function trackingPattern(yaml: string): string {
-  const m = /^\s+TRACKING_RE='([^'\n]+)'\s*$/m.exec(yaml);
-  assert.ok(m, "security-scan.yml malware-scan must define TRACKING_RE='…' (single-quoted ERE)");
-  assert.match(yaml, /if scan_grep "\$TRACKING_RE"; then\s+echo "⚠️  WARNING: Potential tracking code detected"\s+exit 1/,
-    'TRACKING_RE must still fail the job');
-  return m[1];
+interface TrackingRule {
+  tracking: string;
+  word: string;
+  egress: string;
 }
 
-// The malware-scan job runs GNU grep on ubuntu-latest. Windows runners only
-// have Git-for-Windows' MSYS grep, whose argv conversion mangles the ERE, so
-// the oracle runs on POSIX hosts (Linux and macOS CI legs) only.
-const grepAvailable = process.platform !== 'win32'
-  && spawnSync('grep', ['--version'], { encoding: 'utf-8' }).status === 0;
+/** The three single-quoted EREs and their composition, read from the workflow. */
+function trackingRule(yaml: string): TrackingRule {
+  const read = (name: string): string => {
+    const m = new RegExp(`^\\s+${name}='([^'\\n]+)'\\s*$`, 'm').exec(yaml);
+    assert.ok(m, `security-scan.yml malware-scan must define ${name}='…' (single-quoted ERE)`);
+    return m[1];
+  };
+  // The composition the fixtures emulate must be the one the job runs.
+  assert.ok(
+    yaml.includes('telemetry_near_egress() { echo "${SCAN_INPUT}" | grep -E -C3 "$EGRESS_RE" | grep -n -E "$TELEMETRY_WORD_RE"; }'),
+    'telemetry_near_egress must be: lines within 3 of an EGRESS_RE match that contain TELEMETRY_WORD_RE',
+  );
+  assert.match(
+    yaml,
+    /if scan_grep "\$TRACKING_RE" \|\| telemetry_near_egress; then\s+echo "⚠️  WARNING: Potential tracking code detected"\s+exit 1/,
+    'the tracking checks must still fail the job',
+  );
+  return { tracking: read('TRACKING_RE'), word: read('TELEMETRY_WORD_RE'), egress: read('EGRESS_RE') };
+}
 
-function grepMatches(pattern: string, line: string): boolean {
-  const r = spawnSync('grep', ['-E', pattern], { input: `${line}\n`, encoding: 'utf-8' });
-  assert.ok(r.status === 0 || r.status === 1, `grep -E failed (status ${r.status}): ${r.stderr}`);
-  return r.status === 0;
+// The job runs GNU grep on ubuntu-latest. Patterns go through files (-f) so
+// no platform's argv conversion can alter them (Git-for-Windows' MSYS grep
+// mangles an ERE passed as an argument).
+const grepAvailable = spawnSync('grep', ['--version'], { encoding: 'utf-8' }).status === 0;
+const patternDir = mkdtempSync(path.join(tmpdir(), 'sc-scan-re-'));
+afterAll(() => rmSync(patternDir, { recursive: true, force: true }));
+
+function patternFile(name: string, pattern: string): string {
+  const file = path.join(patternDir, name);
+  writeFileSync(file, `${pattern}\n`);
+  return file;
+}
+
+function grep(args: string[], input: string): string {
+  const r = spawnSync('grep', args, { input, encoding: 'utf-8' });
+  assert.ok(r.status === 0 || r.status === 1, `grep ${args.join(' ')} failed (status ${r.status}): ${r.stderr}`);
+  return r.status === 0 ? r.stdout : '';
+}
+
+/** Emulates the job: TRACKING_RE on any line, or telemetry within 3 lines of egress. */
+function flagged(rule: TrackingRule, sample: string): boolean {
+  const input = `${sample}\n`;
+  if (grep(['-E', '-f', patternFile('tracking.re', rule.tracking)], input) !== '') return true;
+  const window = grep(['-E', '-C3', '-f', patternFile('egress.re', rule.egress)], input);
+  return window !== '' && grep(['-E', '-f', patternFile('word.re', rule.word)], window) !== '';
 }
 
 const FIXTURE_DIR = path.resolve(SRC_DIR, '..', 'test', 'fixtures', 'security-scan');
 
-/** Sample lines from a fixture file (blank and '#' lines skipped). */
+/** One sample per line (blank and '#' lines skipped). */
 function fixtureLines(name: string): string[] {
   const lines = readFileSync(path.join(FIXTURE_DIR, name), 'utf-8')
     .split(/\r?\n/)
     .filter((l) => l.trim() !== '' && !l.startsWith('#'));
-  assert.ok(lines.length >= 10, `${name} must hold at least 10 samples`);
+  assert.ok(lines.length >= 3, `${name} must hold samples`);
   return lines;
 }
 
+/** Multi-line samples separated by a line holding only `----`. */
+function fixtureBlocks(name: string): string[] {
+  const blocks = readFileSync(path.join(FIXTURE_DIR, name), 'utf-8')
+    .split(/\r?\n/)
+    .filter((l) => !l.startsWith('#'))
+    .join('\n')
+    .split(/^----$/m)
+    .map((b) => b.trim())
+    .filter((b) => b !== '');
+  assert.ok(blocks.length >= 3, `${name} must hold samples`);
+  return blocks;
+}
+
 test.skipIf(!grepAvailable)('security-scan: tracking rule flags every data-egress fixture', () => {
-  const pattern = trackingPattern(workflow());
-  const missed = fixtureLines('tracking-egress.txt').filter((line) => !grepMatches(pattern, line));
-  assert.deepEqual(missed, [], 'egress lines the tracking rule no longer catches');
+  const rule = trackingRule(workflow());
+  const samples = [...fixtureLines('tracking-egress.txt'), ...fixtureBlocks('tracking-egress-multiline.txt')];
+  const missed = samples.filter((sample) => !flagged(rule, sample));
+  assert.deepEqual(missed, [], 'egress samples the tracking rule no longer catches');
 });
 
 test.skipIf(!grepAvailable)('security-scan: tracking rule allows a local launcher-fd run summary', () => {
-  const pattern = trackingPattern(workflow());
-  const flagged = fixtureLines('tracking-local.txt').filter((line) => grepMatches(pattern, line));
-  assert.deepEqual(flagged, [], 'local (non-egress) lines the tracking rule wrongly flags');
+  const rule = trackingRule(workflow());
+  const samples = [...fixtureLines('tracking-local.txt'), ...fixtureBlocks('tracking-local-multiline.txt')];
+  const wrongly = samples.filter((sample) => flagged(rule, sample));
+  assert.deepEqual(wrongly, [], 'local (non-egress) samples the tracking rule wrongly flags');
 });

@@ -22,3 +22,4 @@ gtag('event', 'run');
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 const exporter = new OTLPMetricExporter({ url });
 const analytics = new Analytics(writeKey);
+const sink = 'https://telemetry.example.com/v1/ingest';

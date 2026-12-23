@@ -108,18 +108,25 @@ jobs:
           # Check for tracking/telemetry that sends data off the machine
           # (SECURITY.md "Tracking & Telemetry"). Concrete indicators only —
           # bare `track` matched `token-tracker`, `untracked` and `track()`
-          # socket bookkeeping. Three alternatives, matched per line:
-          #   1. analytics/tracking SDKs and beacons — always egress;
-          #   2. the word telemetry on the same line as a network egress
-          #      primitive (fetch, http(s) URL or module, axios, net./dgram,
-          #      XMLHttpRequest, WebSocket, undici, socket connect);
-          #   3. a telemetry endpoint/collector/host/URL/DSN setting.
+          # socket bookkeeping. A line is flagged when:
+          #   1. TRACKING_RE matches it: analytics/tracking SDKs and beacons
+          #      (always egress), a telemetry endpoint/collector/host/URL/DSN
+          #      setting, or a URL whose address names telemetry; or
+          #   2. it contains the word telemetry (TELEMETRY_WORD_RE) within 3
+          #      lines of a network egress call (EGRESS_RE: fetch, axios,
+          #      net./dgram, http(s).request/get/post, node: network modules,
+          #      XMLHttpRequest, WebSocket, undici, socket connect). The window
+          #      also catches calls split across lines. Bare URL literals are
+          #      not calls (test/config base URLs), so they are not in EGRESS_RE.
           # A content-free local run summary written to a descriptor the
           # launcher provides (`--telemetry-fd`, #643) has no egress and is
-          # allowed. Positive/negative fixtures: test/fixtures/security-scan/*.txt,
+          # allowed. Positive/negative fixtures: test/fixtures/security-scan/,
           # run through grep -E by src/security-scan-workflow.test.ts.
-          TRACKING_RE='(analytics|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry|@opentelemetry/exporter|[Oo][Tt][Ll][Pp][A-Za-z]*Exporter)|([Tt]elemetry|TELEMETRY).*(\bfetch\b|https?://|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|net|dgram|tls)|XMLHttpRequest|WebSocket|\bundici\b|\.connect\()|(\bfetch\b|https?://|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|net|dgram|tls)|XMLHttpRequest|WebSocket|\bundici\b|\.connect\().*([Tt]elemetry|TELEMETRY)|([Tt]elemetry|TELEMETRY)_?([Ee]ndpoint|ENDPOINT|[Cc]ollector|COLLECTOR|[Ii]ngest|INGEST|[Hh]ost|HOST|[Uu]rl|URL|[Dd]sn|DSN)'
-          if scan_grep "$TRACKING_RE"; then
+          TRACKING_RE='(analytics|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry|@opentelemetry/exporter|[Oo][Tt][Ll][Pp][A-Za-z]*Exporter)|([Tt]elemetry|TELEMETRY)_?([Ee]ndpoint|ENDPOINT|[Cc]ollector|COLLECTOR|[Ii]ngest|INGEST|[Hh]ost|HOST|[Uu]rl|URL|[Dd]sn|DSN)|https?://[A-Za-z0-9.:/_-]*([Tt]elemetry|TELEMETRY)'
+          TELEMETRY_WORD_RE='([Tt]elemetry|TELEMETRY)'
+          EGRESS_RE='(\bfetch\b|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|net|dgram|tls)|XMLHttpRequest|WebSocket|\bundici\b|\.connect\()'
+          telemetry_near_egress() { echo "${SCAN_INPUT}" | grep -E -C3 "$EGRESS_RE" | grep -n -E "$TELEMETRY_WORD_RE"; }
+          if scan_grep "$TRACKING_RE" || telemetry_near_egress; then
             echo "⚠️  WARNING: Potential tracking code detected"
             exit 1
           fi
