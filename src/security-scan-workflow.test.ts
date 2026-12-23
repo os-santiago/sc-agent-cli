@@ -272,8 +272,19 @@ function scratchEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
 }
 
-/** Commit `base` files, then `change` files on a branch, and run the PR-mode step; true when it fails. */
-function prStepFlags(base: Record<string, string>, change: Record<string, string>): boolean {
+interface StepRun { status: number | null; output: string }
+
+/**
+ * Commit `base` files on main, then `change` files on a branch, and run the
+ * real step for `event`. `baseRef: false` leaves origin/main undefined, as on
+ * a checkout without the base branch.
+ */
+function runStep(opts: {
+  base: Record<string, string>;
+  change: Record<string, string>;
+  event: 'pull_request' | 'push';
+  baseRef?: boolean;
+}): StepRun {
   const repo = mkdtempSync(path.join(tmpdir(), 'sc-scan-pr-'));
   try {
     const git = (...args: string[]): void => {
@@ -287,20 +298,25 @@ function prStepFlags(base: Record<string, string>, change: Record<string, string
       }
     };
     git('init', '-q', '-b', 'main');
-    put(base);
+    put(opts.base);
     git('add', '-A');
     git('commit', '-q', '-m', 'base');
-    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    if (opts.baseRef !== false) git('update-ref', 'refs/remotes/origin/main', 'HEAD');
     git('checkout', '-q', '-b', 'pr');
-    put(change);
+    put(opts.change);
     git('add', '-A');
     git('commit', '-q', '-m', 'change');
-    const r = spawnSync('bash', ['-c', trackingStepScript(workflow(), 'pull_request')], { cwd: repo, env: scratchEnv(), encoding: 'utf-8' });
+    const r = spawnSync('bash', ['-c', trackingStepScript(workflow(), opts.event)], { cwd: repo, env: scratchEnv(), encoding: 'utf-8' });
     assert.ok(r.status === 0 || r.status === 1, `step script failed to run (status ${r.status}): ${r.stderr}`);
-    return r.status === 1;
+    return { status: r.status, output: `${r.stdout}${r.stderr}` };
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+}
+
+/** Run the PR-mode step; true when it fails the job. */
+function prStepFlags(base: Record<string, string>, change: Record<string, string>): boolean {
+  return runStep({ base, change, event: 'pull_request' }).status === 1;
 }
 
 test.skipIf(!bashAndGit)('security-scan: on PRs, telemetry added next to an existing egress call is flagged', () => {
@@ -340,3 +356,51 @@ test.skipIf(!bashAndGit)('security-scan: on PRs, unrelated edits near egress and
     'a local launcher-fd summary write must pass',
   );
 });
+
+// #647 follow-ups from the #644 re-audit.
+
+test.skipIf(!bashAndGit)('security-scan: a PR scan fails closed when the base ref is missing', () => {
+  const r = runStep({
+    base: { 'src/provider.ts': 'provider.base.txt' },
+    change: { 'src/provider.ts': 'provider.adds-telemetry.txt' },
+    event: 'pull_request',
+    baseRef: false,
+  });
+  assert.equal(r.status, 1, `a missing base must fail the job, not scan nothing\n${r.output}`);
+  assert.match(r.output, /base ref origin\/main not found/);
+});
+
+test.skipIf(!bashAndGit)('security-scan: push mode runs the window check over the full tree', () => {
+  const r = runStep({
+    base: { 'src/provider.ts': 'provider.base.txt' },
+    change: { 'src/provider.ts': 'provider.adds-telemetry.txt' },
+    event: 'push',
+  });
+  assert.equal(r.status, 1, `push mode must flag telemetry 3 lines from an egress call\n${r.output}`);
+  assert.match(r.output, /Scan scope: full tree/);
+});
+
+test.skipIf(!bashAndGit)('security-scan: windows never join lines from different hunks', () => {
+  // The egress call ends one hunk's context and the telemetry line starts the
+  // next hunk's context; in the file they are 8 lines apart.
+  const r = runStep({
+    base: { 'src/report.ts': 'separated.base.txt' },
+    change: { 'src/report.ts': 'separated.changed.txt' },
+    event: 'pull_request',
+  });
+  assert.equal(r.status, 0, `lines 8 apart in the file must not share a window\n${r.output}`);
+});
+
+for (const [name, fixture] of [
+  ['starts with ++ (looks like a +++ header in the diff)', 'counter.adds-plusplus.txt'],
+  ['starts with an inline /**/ comment', 'counter.adds-inline-comment.txt'],
+] as const) {
+  test.skipIf(!bashAndGit)(`security-scan: an added line that ${name} is still scanned`, () => {
+    const r = runStep({
+      base: { 'src/counter.ts': 'counter.base.txt' },
+      change: { 'src/counter.ts': fixture },
+      event: 'pull_request',
+    });
+    assert.equal(r.status, 1, `the added line must reach the scan\n${r.output}`);
+  });
+}
