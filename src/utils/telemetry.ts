@@ -207,7 +207,7 @@ export interface ToolOutcomeRecord {
   /** Registered tool name, or null when the model named an unknown tool. */
   tool: string | null;
   outcome: ToolOutcome;
-  /** The call was classified as a workspace mutation. */
+  /** The call was classified as a workspace mutation (memory_write is not). */
   mutating: boolean;
   /**
    * In-memory identity of the file a successful write_file/edit_file wrote.
@@ -585,7 +585,10 @@ function privatizeDescriptor(fd: number): number {
   try {
     const before = fstatSync(fd);
     if (!before.isFIFO() && !before.isFile()) return fd;
-    const dup = openSync(`/proc/self/fd/${fd}`, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+    // Pipes: non-blocking, so opening never waits for a reader. Files and
+    // memfds: append, so a reopen never overwrites what the launcher wrote.
+    const mode = before.isFile() ? fsConstants.O_APPEND : fsConstants.O_NONBLOCK;
+    const dup = openSync(`/proc/self/fd/${fd}`, fsConstants.O_WRONLY | mode);
     const after = fstatSync(dup);
     if (after.ino !== before.ino || after.dev !== before.dev) {
       closeSync(dup);

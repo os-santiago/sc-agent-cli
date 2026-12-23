@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { ToolCall } from '../types.js';
 import { getToolByName } from '../../tools/registry.js';
 import type { ToolContext } from '../../tools/tool.js';
-import { isMutatingToolCall } from '../../utils/mutation-detector.js';
+import { isMutatingToolCall, isWorkspaceMutatingToolCall } from '../../utils/mutation-detector.js';
 import { enhanceError, formatEnhancedError } from '../../utils/error-enhancer.js';
 import { redactSecrets, redactDeep } from '../../utils/secret-redaction.js';
 import { verboseToolCall } from '../../utils/verbose-logger.js';
@@ -97,7 +97,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     deps.log(chalk.gray(`  │ ${chalk.red('✗')} ${toolName}: ${parseError}`));
     deps.audit.toolArgsParseError(toolName, parseError);
     deps.toolsUsed.push({name: toolName, success: false, error: redactSecrets(parseError)});
-    deps.onToolOutcome?.({ tool: toolName, outcome: 'error', mutating: isMutatingToolCall(toolName, undefined) });
+    deps.onToolOutcome?.({ tool: toolName, outcome: 'error', mutating: isWorkspaceMutatingToolCall(toolName, undefined) });
     return {
       role: 'tool' as const,
       content: `Error: ${parseError}`,
@@ -115,7 +115,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     deps.log(chalk.gray(`  │ ${chalk.red('✗')} ${denied}`));
     deps.audit.toolDenied(deps.iteration, toolName, denied);
     deps.toolsUsed.push({name: toolName, success: false, error: redactSecrets(denied), args});
-    deps.onToolOutcome?.({ tool: toolName, outcome: 'refused', mutating: true });
+    deps.onToolOutcome?.({ tool: toolName, outcome: 'refused', mutating: isWorkspaceMutatingToolCall(toolName, args) });
     return {
       role: 'tool' as const,
       content: `Error: ${denied}`,
@@ -151,7 +151,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
     deps.onToolOutcome?.({
       tool: toolName,
       outcome: 'ok',
-      mutating: isMutatingToolCall(toolName, args),
+      mutating: isWorkspaceMutatingToolCall(toolName, args),
       fileKey: fileKeyFor(deps, toolName, args),
     });
     return {
@@ -170,7 +170,7 @@ export async function executeToolCall(deps: ToolExecutionDeps, toolCall: ToolCal
 
     deps.log(chalk.gray(`  │ ${errorIcon} ${toolName} failed: ${errorMsg}`));
     deps.toolsUsed.push({name: toolName, success: false, error: redactSecrets(errorMsg), args});
-    deps.onToolOutcome?.({ tool: toolName, outcome: classifyToolFailure(errorMsg), mutating: isMutatingToolCall(toolName, args) });
+    deps.onToolOutcome?.({ tool: toolName, outcome: classifyToolFailure(errorMsg), mutating: isWorkspaceMutatingToolCall(toolName, args) });
 
     // Enrich error with contextual analysis so the LLM can respond intelligently
     const enhanced = enhanceError(toolName, errorMsg, deps.shellType);

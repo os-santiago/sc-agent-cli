@@ -3,7 +3,7 @@
 
 import { afterEach, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -460,10 +460,13 @@ describe('descriptor handling', () => {
     const file = join(dir, 'telemetry.jsonl');
     const fd = openSync(file, 'w');
     opened.push(fd);
+    writeSync(fd, 'launcher-header\n');
     const sink = new TelemetrySink({ fd });
     assert.throws(() => fstatSync(fd), /EBADF/, 'original descriptor number is closed');
     assert.equal(sink.flush(0), true);
-    assertValid(JSON.parse(readFileSync(file, 'utf-8')));
+    const [header, line] = readFileSync(file, 'utf-8').split('\n');
+    assert.equal(header, 'launcher-header', 'a file descriptor is appended to, never overwritten');
+    assertValid(JSON.parse(line));
   });
 });
 
