@@ -96,13 +96,60 @@ jobs:
           # `token-tracker`, `track()` socket bookkeeping) on every PR.
           # push/schedule still scan the full tree.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            SCAN_INPUT=$(git diff -U0 origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.js' | grep '^+' | grep -v '^+++' | grep -vE '^\+\s*(//|\*|/\*)' || true)
-            # The telemetry-near-egress window also needs the unchanged lines
-            # around each change: an added `telemetry` field next to an
-            # existing fetch is egress too. -U3 matches the 3-line window;
-            # hunks are kept apart by their @@ lines, and removed lines are
-            # dropped so the window sees the new file.
-            WINDOW_INPUT=$(git diff -U3 origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.js' | grep -E '^([+ ]|@@)' | grep -v '^+++' | sed -E 's/^@@.*/@@/; s/^[+ ]//' | grep -vE '^\s*(//|\*|/\*)' || true)
+            # Fail closed: a missing or unreadable base must never turn into an
+            # empty scan that passes.
+            BASE="origin/${{ github.base_ref }}"
+            if ! git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null; then
+              echo "::error::base ref ${BASE} not found; cannot compute the PR diff"
+              exit 1
+            fi
+            if ! PR_DIFF=$(git diff -U3 "${BASE}...HEAD" -- '*.ts' '*.js'); then
+              echo "::error::git diff against ${BASE} failed"
+              exit 1
+            fi
+            # One state machine reads the diff. File headers are skipped by
+            # state, not by prefix, so an added line such as `++i` or
+            # `/**/ call()` is kept. Hunk bodies are walked by the line counts
+            # in their @@ header. Only whole comment lines are dropped.
+            #   added  -> SCAN_INPUT: the added lines, each prefixed with '+'.
+            #   window -> WINDOW_INPUT: the new file around each change (added
+            #             and context lines, removed lines dropped), so that an
+            #             added `telemetry` field next to an existing fetch is
+            #             egress too. -U3 matches the 3-line window, and each
+            #             hunk starts with 3 separator lines so that windows
+            #             never join lines from different hunks or files.
+            DIFF_AWK='
+              function whole_comment(s,   t, rest) {
+                t = s; sub(/^[ \t]+/, "", t)
+                if (t ~ /^\/\//) return 1
+                if (t ~ /^\/\*/ || t ~ /^\*/) {
+                  if (index(t, "*/") == 0) return 1
+                  rest = substr(t, index(t, "*/") + 2)
+                  return rest ~ /^[ \t]*$/
+                }
+                return 0
+              }
+              function emit(kind, text) {
+                if (whole_comment(text)) return
+                if (mode == "added" && kind == "+") print "+" text
+                else if (mode == "window") print text
+              }
+              old > 0 || new > 0 {
+                c = substr($0, 1, 1); text = substr($0, 2)
+                if (c == "+") { new--; emit("+", text) }
+                else if (c == " ") { old--; new--; emit(" ", text) }
+                else if (c == "-") { old-- }
+                next
+              }
+              /^@@ / {
+                o = $2; n = $3; sub(/^-/, "", o); sub(/^\+/, "", n)
+                old = (split(o, a, ",") > 1) ? a[2] + 0 : 1
+                new = (split(n, b, ",") > 1) ? b[2] + 0 : 1
+                if (mode == "window") { print "@@"; print "@@"; print "@@" }
+              }
+            '
+            SCAN_INPUT=$(printf '%s\n' "${PR_DIFF}" | awk -v mode=added "${DIFF_AWK}")
+            WINDOW_INPUT=$(printf '%s\n' "${PR_DIFF}" | awk -v mode=window "${DIFF_AWK}")
             SCOPE_DESC="added lines"
           else
             SCAN_INPUT=$(cat $(find src/ -name '*.ts' -o -name '*.js') 2>/dev/null || true)
