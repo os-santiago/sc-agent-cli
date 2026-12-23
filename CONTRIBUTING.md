@@ -182,10 +182,13 @@ local option (`sc profile use ollama`).
 - **PR title** (`pr-title.yml`): validates the PR title against
   conventional-commit types (`feat`, `fix`, `docs`, `style`, `refactor`,
   `perf`, `test`, `build`, `ci`, `chore`, `revert`, `security`) whenever the
-  PR is opened, edited, or reopened. It runs on `pull_request_target` with a
+  PR is opened, edited, reopened, or updated. It runs on `pull_request` (GitHub
+  blocks `pull_request_target` in public repositories by default) with a
   SHA-pinned `amannn/action-semantic-pull-request` and never checks out your
-  code — the title alone is linted. Fix a red check by renaming the title,
-  not by pushing new commits.
+  code — the title alone is linted. Because the workflow file comes from the
+  PR, a change to `.github/workflows/` auto-requests code-owner review; the
+  independent audit enforces that review. Fix a red check by renaming the
+  title, not by pushing new commits.
 
 If your change legitimately needs a flagged pattern, expect to justify it in
 review — the scans are intentional.
