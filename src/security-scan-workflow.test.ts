@@ -27,7 +27,7 @@
 import { afterAll, test } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -163,7 +163,7 @@ function trackingRule(yaml: string): TrackingRule {
   };
   // The composition the fixtures emulate must be the one the job runs.
   assert.ok(
-    yaml.includes('telemetry_near_egress() { echo "${SCAN_INPUT}" | grep -E -C3 "$EGRESS_RE" | grep -n -E "$TELEMETRY_WORD_RE"; }'),
+    yaml.includes('telemetry_near_egress() { echo "${WINDOW_INPUT}" | grep -E -C3 "$EGRESS_RE" | grep -n -E "$TELEMETRY_WORD_RE"; }'),
     'telemetry_near_egress must be: lines within 3 of an EGRESS_RE match that contain TELEMETRY_WORD_RE',
   );
   assert.match(
@@ -237,4 +237,81 @@ test.skipIf(!grepAvailable)('security-scan: tracking rule allows a local launche
   const samples = [...fixtureLines('tracking-local.txt'), ...fixtureBlocks('tracking-local-multiline.txt')];
   const wrongly = samples.filter((sample) => flagged(rule, sample));
   assert.deepEqual(wrongly, [], 'local (non-egress) samples the tracking rule wrongly flags');
+});
+
+// The real step, run in pull_request mode against a temporary git repo. The
+// window must see the unchanged lines around a change: a one-line edit that
+// adds a telemetry field next to an existing fetch is egress, while a local
+// summary write is not. Needs bash and git; the job itself runs on
+// ubuntu-latest, so Windows (MSYS argv handling) is not exercised here.
+const bashAndGit = process.platform !== 'win32'
+  && spawnSync('bash', ['--version']).status === 0
+  && spawnSync('git', ['--version']).status === 0;
+
+/** The malware-scan step from scan-input selection through the tracking check, for one event. */
+function trackingStepScript(yaml: string, event: string): string {
+  const start = yaml.indexOf('if [ "${{ github.event_name }}" = "pull_request" ]; then');
+  const marker = 'echo "⚠️  WARNING: Potential tracking code detected"';
+  const end = yaml.indexOf('fi', yaml.indexOf(marker));
+  assert.ok(start > 0 && end > start, 'malware-scan step layout changed');
+  return yaml.slice(start, end + 2)
+    .split('\n')
+    .map((l) => l.replace(/^ {10}/, ''))
+    .join('\n')
+    .replaceAll('${{ github.event_name }}', event)
+    .replaceAll('${{ github.base_ref }}', 'main');
+}
+
+const PR_CONTEXT = path.join(FIXTURE_DIR, 'pr-context');
+
+/** Commit `base` files, then `change` files on a branch, and run the PR-mode step; true when it fails. */
+function prStepFlags(base: Record<string, string>, change: Record<string, string>): boolean {
+  const repo = mkdtempSync(path.join(tmpdir(), 'sc-scan-pr-'));
+  try {
+    const git = (...args: string[]): void => {
+      const r = spawnSync('git', ['-c', 'user.name=scan-test', '-c', 'user.email=scan-test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf-8' });
+      assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    };
+    const put = (files: Record<string, string>): void => {
+      for (const [target, fixture] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(repo, target)), { recursive: true });
+        copyFileSync(path.join(PR_CONTEXT, fixture), path.join(repo, target));
+      }
+    };
+    git('init', '-q', '-b', 'main');
+    put(base);
+    git('add', '-A');
+    git('commit', '-q', '-m', 'base');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    git('checkout', '-q', '-b', 'pr');
+    put(change);
+    git('add', '-A');
+    git('commit', '-q', '-m', 'change');
+    const r = spawnSync('bash', ['-c', trackingStepScript(workflow(), 'pull_request')], { cwd: repo, encoding: 'utf-8' });
+    assert.ok(r.status === 0 || r.status === 1, `step script failed to run (status ${r.status}): ${r.stderr}`);
+    return r.status === 1;
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+test.skipIf(!bashAndGit)('security-scan: on PRs, telemetry added next to an existing egress call is flagged', () => {
+  assert.equal(
+    prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/provider.ts': 'provider.adds-telemetry.txt' }),
+    true,
+    'a one-line edit adding a telemetry field 3 lines below an unchanged fetch must fail the job',
+  );
+});
+
+test.skipIf(!bashAndGit)('security-scan: on PRs, unrelated edits near egress and a local summary write pass', () => {
+  assert.equal(
+    prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/provider.ts': 'provider.adds-field.txt' }),
+    false,
+    'an edit next to a fetch that carries no telemetry must pass',
+  );
+  assert.equal(
+    prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/sink.ts': 'local-summary.txt' }),
+    false,
+    'a local launcher-fd summary write must pass',
+  );
 });
