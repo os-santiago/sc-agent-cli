@@ -1,0 +1,14 @@
+# Local, content-free run summary code (real lines from #643) and ordinary
+# identifiers: none may match TRACKING_RE. One sample per line; '#' lines are comments.
+import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv } from './utils/telemetry.js';
+.option('--telemetry-fd <n>', 'Write the content-free run summary v2 (JSON line) to this launcher-owned descriptor on exit (env: SC_TELEMETRY_FD)')
+export const TELEMETRY_FD_ENV = 'SC_TELEMETRY_FD';
+export const TELEMETRY_MAX_BYTES = 32 * 1024;
+getTelemetrySink()?.setOutcome({ errorClass: telemetryErrorClass(err) });
+this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is not open; telemetry skipped`);
+const dup = openSync(`/proc/self/fd/${fd}`, fsConstants.O_WRONLY | mode);
+public readonly telemetry: RunTelemetry;
+telemetry?.setSource(() => ({ ...agent.telemetry.snapshot(), iterations: agent.getStats().totalIterations }));
+const line = serializeTelemetry(summary);
+this.tokenTracker.addInput(est);
+const untracked = status.filter((s) => s.startsWith('??'));
