@@ -21,7 +21,7 @@ import { writeFileSecureSync } from '../utils/secure-fs.js';
 import { buildRunManifest, emitRunManifest, type RunExitReason } from '../utils/run-manifest.js';
 import { detectSessionResolution } from '../utils/resolution-detector.js';
 import { EXIT_CODES } from '../utils/exit-codes.js';
-import { deriveNoChangeCause, getTelemetrySink, telemetryErrorClass } from '../utils/telemetry.js';
+import { RunTelemetry, deriveNoChangeCause, getTelemetrySink, telemetryErrorClass } from '../utils/telemetry.js';
 import { registerConfigSecrets } from '../utils/secret-redaction.js';
 import { writeSessionTrace, writeSessionStatus } from '../utils/session-trace.js';
 import { resolveRolePipeline, resolveMaxRoleFixes, runRolePipeline } from '../core/roles.js';
@@ -36,6 +36,9 @@ import {
 } from './session/index.js';
 
   export async function startChatSession(options: AgentOptions): Promise<void> {
+  // #640: one telemetry collector for the whole session, shared by every
+  // Agent the session builds (they all spread `options`).
+  options = { ...options, telemetry: options.telemetry ?? new RunTelemetry() };
   let agent = new Agent(options);
   let history: Message[] = [];
   const historyCheckpoints: Message[][] = [];

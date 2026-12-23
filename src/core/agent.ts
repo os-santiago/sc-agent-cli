@@ -110,10 +110,11 @@ export class Agent {
   private sandbox?: SandboxRuntime;
   private _contextBudgetReport: ContextBudgetReport | null = null;
   /** #640 content-free run telemetry (counts and durations only). */
-  public readonly telemetry = new RunTelemetry();
+  public readonly telemetry: RunTelemetry;
 
   constructor(private options: AgentOptions) {
     this.callbacks = options.callbacks;
+    this.telemetry = options.telemetry ?? new RunTelemetry();
     this.events = new AgentEvents(this.callbacks, options.quiet);
     // #472: register the run's credentials for exact-match masking before
     // any tool output or persistence write can carry them.

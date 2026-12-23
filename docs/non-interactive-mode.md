@@ -232,9 +232,18 @@ Guarantees:
 - **Never fatal.** An invalid value, or a descriptor that is not open or
   fails to accept the write, is one stderr note; the run and its exit code
   are unchanged.
-- **Launcher-owned.** On Linux, scc replaces the inherited descriptor at
-  startup with a private close-on-exec copy, so tool child processes cannot
-  write to it or hold it open after scc exits.
+- **Launcher-owned.** On Linux, scc tries at startup to replace an
+  inherited pipe or file descriptor with a private close-on-exec copy, so
+  tool child processes cannot write to it or hold it open after scc exits.
+  - A read-only descriptor is never made writable.
+  - A socket, or a file whose copy fails, is kept as inherited.
+  - A pipe that cannot be reopened non-blocking is skipped with a stderr
+    note, so the write never blocks exit.
+  - On macOS and Windows the inherited descriptor is used as is. The launcher
+    should read it concurrently, or hand over a pipe with at least 32 KiB
+    free.
+- **Delegation.** With `--devcontainer`, a host process that delegates the
+  run into the container writes no summary (record it as unavailable).
 - **Additive.** The stdout manifest and `--summary-file` keep their v1 shape.
 
 ---

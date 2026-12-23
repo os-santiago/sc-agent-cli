@@ -452,6 +452,29 @@ describe('descriptor handling', () => {
     assert.match(notes.join('\n'), /telemetry write to descriptor \d+ failed/);
   });
 
+  test('discard: a delegated run writes nothing and says so', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
+    const fd = openSync(join(dir, 'telemetry.jsonl'), 'w+');
+    opened.push(fd);
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l), privatize: false });
+    sink.discard('the run was delegated to a devcontainer');
+    assert.equal(sink.flush(0), false);
+    assert.equal(readFd(fd), '');
+    assert.match(notes.join('\n'), /telemetry not written \(the run was delegated/);
+  });
+
+  test.skipIf(process.platform !== 'linux')('linux: a read-only descriptor is never upgraded to writable', () => {
+    const fd = openSync(SCHEMA_PATH, 'r');
+    opened.push(fd);
+    const sizeBefore = fstatSync(fd).size;
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
+    assert.equal(sink.flush(0), false);
+    assert.equal(fstatSync(fd).size, sizeBefore, 'the file is unchanged');
+    assert.match(notes.join('\n'), /telemetry write to descriptor \d+ failed/);
+  });
+
   test('a throwing source still yields a valid (empty-run) summary', () => {
     const sink = new TelemetrySink({ fd: null });
     sink.setSource(() => { throw new Error('boom'); });

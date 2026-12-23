@@ -100,6 +100,10 @@ program
           });
           if (outcome.executed) {
             // The in-container run owns the manifest/exit contract — propagate.
+            // #640: the host did no agent work and the launcher's descriptor
+            // does not reach the container, so the host writes no summary;
+            // a consumer records telemetry as unavailable.
+            getTelemetrySink()?.discard('the run was delegated to a devcontainer');
             process.exit(outcome.exitCode);
           } else {
             devcontainerRun = outcome.runInfo;

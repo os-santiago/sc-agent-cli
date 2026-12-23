@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { executeToolCall, executeToolCalls, type ToolExecutionDeps, type ToolUseRecord } from './tool-execution.js';
@@ -136,4 +136,15 @@ test('#640 onToolOutcome: ok/error/refused, unknown names as null, file keys for
   assert.equal(records[2].fileKey, records[3].fileKey);
   assert.equal(records[0].fileKey, undefined);
   assert.equal(records[4].fileKey, undefined);
+});
+
+test.skipIf(process.platform === 'win32')('#640 file identity is canonical: a symlink alias and its target are one file', async () => {
+  writeFileSync(join(workspace, 'real.txt'), 'a');
+  symlinkSync(join(workspace, 'real.txt'), join(workspace, 'alias.txt'));
+  const records: ToolOutcomeRecord[] = [];
+  const deps = makeDeps({ onToolOutcome: (r) => records.push(r) });
+  await executeToolCall(deps, call('write_file', JSON.stringify({ path: 'real.txt', content: 'x' }), 'a'));
+  await executeToolCall(deps, call('write_file', JSON.stringify({ path: 'alias.txt', content: 'y' }), 'b'));
+  assert.deepEqual(records.map((r) => r.outcome), ['ok', 'ok']);
+  assert.equal(records[0].fileKey, records[1].fileKey);
 });

@@ -571,32 +571,65 @@ export function telemetryFdFromArgv(argv: readonly string[]): string | undefined
   return value;
 }
 
+/** Outcome of the Linux descriptor swap. */
+type PrivatizeResult =
+  | { fd: number; skip?: undefined }
+  | { fd: null; skip: string };
+
+/** Access mode of an open descriptor from /proc/self/fdinfo (Linux), or null. */
+function linuxAccessMode(fd: number): 'read' | 'write' | 'readwrite' | null {
+  try {
+    const info = readFileSync(`/proc/self/fdinfo/${fd}`, 'utf-8');
+    const m = /^flags:\s*([0-7]+)$/m.exec(info);
+    if (!m) return null;
+    const mode = parseInt(m[1], 8) & 0o3;
+    return mode === 0 ? 'read' : mode === 1 ? 'write' : 'readwrite';
+  } catch {
+    return null;
+  }
+}
+
 /**
- * On Linux, swap the inherited descriptor for a private close-on-exec one
- * that refers to the same pipe/file (via /proc/self/fd), then close the
+ * On Linux, try to swap the inherited descriptor for a private close-on-exec
+ * one that refers to the same pipe/file (via /proc/self/fd), then close the
  * inherited number. Children spawned by tools (run_shell, MCP servers) then
  * neither inherit the launcher's descriptor — they cannot forge telemetry —
- * nor hold the pipe open past scc's own exit. Any failure keeps the original
- * descriptor.
+ * nor hold the pipe open past scc's own exit.
+ *
+ * - A read-only descriptor is never upgraded to a writable one: it is kept
+ *   as is, so the write fails and is reported.
+ * - Sockets and other descriptor types are kept as is.
+ * - A pipe that cannot be reopened non-blocking is skipped: its original
+ *   flags may block the final write, and telemetry must never hold up exit.
+ * - Any other failure keeps the original descriptor.
  */
-function privatizeDescriptor(fd: number): number {
-  if (process.platform !== 'linux') return fd;
+function privatizeDescriptor(fd: number): PrivatizeResult {
+  if (process.platform !== 'linux') return { fd };
+  let before;
   try {
-    const before = fstatSync(fd);
-    if (!before.isFIFO() && !before.isFile()) return fd;
-    // Pipes: non-blocking, so opening never waits for a reader. Files and
-    // memfds: append, so a reopen never overwrites what the launcher wrote.
+    before = fstatSync(fd);
+  } catch {
+    return { fd };
+  }
+  if (!before.isFIFO() && !before.isFile()) return { fd };
+  if (linuxAccessMode(fd) === 'read') return { fd };
+  try {
+    // Pipes: non-blocking, so opening never waits for a reader and the
+    // write cannot block. Files and memfds: append, so a reopen never
+    // overwrites what the launcher wrote.
     const mode = before.isFile() ? fsConstants.O_APPEND : fsConstants.O_NONBLOCK;
     const dup = openSync(`/proc/self/fd/${fd}`, fsConstants.O_WRONLY | mode);
     const after = fstatSync(dup);
     if (after.ino !== before.ino || after.dev !== before.dev) {
       closeSync(dup);
-      return fd;
+      throw new Error('descriptor identity changed');
     }
     closeSync(fd);
-    return dup;
+    return { fd: dup };
   } catch {
-    return fd;
+    return before.isFIFO()
+      ? { fd: null, skip: 'is a pipe that could not be reopened non-blocking' }
+      : { fd };
   }
 }
 
@@ -667,7 +700,11 @@ export class TelemetrySink {
       }
     }
     if (this.fd !== null && options.privatize !== false) {
-      this.fd = privatizeDescriptor(this.fd);
+      const result = privatizeDescriptor(this.fd);
+      if (result.fd === null) {
+        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) ${result.skip}; telemetry skipped`);
+      }
+      this.fd = result.fd;
     }
     if (this.fd !== null) {
       try {
@@ -711,6 +748,16 @@ export class TelemetrySink {
       outcome: this.outcome,
       totalMs: this.now() - this.startedAt,
     });
+  }
+
+  /**
+   * Never write: the run was handed to another process (devcontainer) that
+   * owns the outcome. A consumer then records telemetry as unavailable.
+   */
+  discard(reason: string): void {
+    if (this.fd === null || this.written) return;
+    this.written = true;
+    this.stderr(`scc: telemetry not written (${reason})`);
   }
 
   /** Write the summary once. Returns true when bytes reached the descriptor. */

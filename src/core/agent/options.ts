@@ -2,9 +2,16 @@ import type { ProjectConfig, AgentCallbacks } from '../types.js';
 import type { CheckpointData } from '../../utils/checkpoint.js';
 import type { DevcontainerRunInfo } from '../devcontainer.js';
 import type { AgentRole, RoleResolution } from '../roles.js';
+import type { RunTelemetry } from '../../utils/telemetry.js';
 
 export interface AgentOptions {
   workspaceRoot: string;
+  /**
+   * #640 session-wide telemetry collector. Agents rebuilt by /reload,
+   * /model or permission changes receive the same instance through
+   * `...options`, so counters survive an agent swap.
+   */
+  telemetry?: RunTelemetry;
   config: ProjectConfig;
   autoApprove?: boolean;
   systemPrompt?: string;

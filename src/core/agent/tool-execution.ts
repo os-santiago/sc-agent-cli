@@ -1,5 +1,6 @@
 import chalk from 'chalk';
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import type { ToolCall } from '../types.js';
 import { getToolByName } from '../../tools/registry.js';
 import type { ToolContext } from '../../tools/tool.js';
@@ -63,7 +64,14 @@ const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file']);
 
 function fileKeyFor(deps: ToolExecutionDeps, toolName: string, args: Record<string, unknown>): string | undefined {
   if (!FILE_WRITE_TOOLS.has(toolName) || typeof args.path !== 'string' || args.path.length === 0) return undefined;
-  return path.resolve(deps.toolContext.workspaceRoot, args.path);
+  const resolved = path.resolve(deps.toolContext.workspaceRoot, args.path);
+  // The write succeeded, so the target exists: use its canonical identity so
+  // a symlink alias and its target count as one file (as resolveSafePath does).
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 /** Execute a single tool call; failures return an error tool-result instead of throwing (#406). */
