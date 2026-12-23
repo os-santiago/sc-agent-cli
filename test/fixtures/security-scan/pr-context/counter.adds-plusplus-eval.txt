@@ -1,0 +1,5 @@
+export let total = 0;
+export function bump(): void {
+  total += 1;
+++evalCount, eval(source);
+}
