@@ -15,6 +15,7 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
   mkdtempSync,
   openSync,
   readdirSync,
@@ -393,8 +394,12 @@ function makeFifo(): Fifo {
   const path = join(dir, 'telemetry.fifo');
   const made = spawnSync('mkfifo', [path]);
   assert.equal(made.status, 0, `mkfifo failed: ${made.stderr}`);
-  const readFd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
-  const writeFd = openSync(path, fsConstants.O_WRONLY);
+  // Open the path once (inside a private mkdtemp dir, no symlink follow),
+  // check what was opened, and derive the write end from that descriptor
+  // rather than reopening the path.
+  const readFd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+  assert.ok(fstatSync(readFd).isFIFO(), 'the opened path is the FIFO just created');
+  const writeFd = openSync(`/proc/self/fd/${readFd}`, fsConstants.O_WRONLY);
   let open = [readFd, writeFd];
   return {
     path,
