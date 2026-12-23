@@ -1,8 +1,0 @@
-export async function send(url: string, body: Record<string, unknown>, headers: Record<string, string>) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ ...body, telemetry: { runs: 1 } }),
-  });
-  return res.json();
-}

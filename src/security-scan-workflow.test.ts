@@ -241,7 +241,7 @@ test.skipIf(!grepAvailable)('security-scan: tracking rule allows a local launche
 
 // The real step, run in pull_request mode against a temporary git repo. The
 // window must see the unchanged lines around a change: a one-line edit that
-// adds a telemetry field next to an existing fetch is egress, while a local
+// adds a telemetry field next to an existing egress call is egress, while a local
 // summary write is not. Needs bash and git; the job itself runs on
 // ubuntu-latest, so Windows (MSYS argv handling) is not exercised here.
 const bashAndGit = process.platform !== 'win32'
@@ -299,7 +299,7 @@ test.skipIf(!bashAndGit)('security-scan: on PRs, telemetry added next to an exis
   assert.equal(
     prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/provider.ts': 'provider.adds-telemetry.txt' }),
     true,
-    'a one-line edit adding a telemetry field 3 lines below an unchanged fetch must fail the job',
+    'a one-line edit adding a telemetry field 3 lines below an unchanged egress call must fail the job',
   );
 });
 
@@ -307,7 +307,7 @@ test.skipIf(!bashAndGit)('security-scan: on PRs, unrelated edits near egress and
   assert.equal(
     prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/provider.ts': 'provider.adds-field.txt' }),
     false,
-    'an edit next to a fetch that carries no telemetry must pass',
+    'an edit next to an egress call that carries no telemetry must pass',
   );
   assert.equal(
     prStepFlags({ 'src/provider.ts': 'provider.base.txt' }, { 'src/sink.ts': 'local-summary.txt' }),
