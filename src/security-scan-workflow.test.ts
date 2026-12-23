@@ -262,6 +262,20 @@ function trackingStepScript(yaml: string, event: string): string {
     .replaceAll('${{ github.base_ref }}', 'main');
 }
 
+/** The whole malware-scan step body from scan-input selection to its last line, for one event. */
+function fullStepScript(yaml: string, event: string): string {
+  const start = yaml.indexOf('if [ "${{ github.event_name }}" = "pull_request" ]; then');
+  const last = 'echo "✅ No suspicious patterns detected"';
+  const end = yaml.indexOf(last, start);
+  assert.ok(start > 0 && end > start, 'malware-scan step layout changed');
+  return yaml.slice(start, end + last.length)
+    .split('\n')
+    .map((l) => l.replace(/^ {10}/, ''))
+    .join('\n')
+    .replaceAll('${{ github.event_name }}', event)
+    .replaceAll('${{ github.base_ref }}', 'main');
+}
+
 const PR_CONTEXT = path.join(FIXTURE_DIR, 'pr-context');
 
 // Git exports GIT_DIR, GIT_INDEX_FILE and friends to hooks. This test runs
@@ -284,6 +298,14 @@ function runStep(opts: {
   change: Record<string, string>;
   event: 'pull_request' | 'push';
   baseRef?: boolean;
+  /** Start the PR branch as an orphan, so it shares no history with main. */
+  unrelatedBase?: boolean;
+  /** .gitattributes content the PR adds. */
+  attributes?: string;
+  /** Repository git config set before the step runs, e.g. ['diff.suppressBlankEmpty', 'true']. */
+  config?: Array<[string, string]>;
+  /** Run the whole step (every rule), not only through the tracking check. */
+  allRules?: boolean;
 }): StepRun {
   const repo = mkdtempSync(path.join(tmpdir(), 'sc-scan-pr-'));
   try {
@@ -302,11 +324,15 @@ function runStep(opts: {
     git('add', '-A');
     git('commit', '-q', '-m', 'base');
     if (opts.baseRef !== false) git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-    git('checkout', '-q', '-b', 'pr');
+    git('checkout', '-q', ...(opts.unrelatedBase ? ['--orphan', 'pr'] : ['-b', 'pr']));
     put(opts.change);
+    if (opts.attributes !== undefined) writeFileSync(path.join(repo, '.gitattributes'), opts.attributes);
     git('add', '-A');
     git('commit', '-q', '-m', 'change');
-    const r = spawnSync('bash', ['-c', trackingStepScript(workflow(), opts.event)], { cwd: repo, env: scratchEnv(), encoding: 'utf-8' });
+    for (const [key, value] of opts.config ?? []) git('config', key, value);
+    // Actions runs a `run:` step as `bash -e {0}`.
+    const script = opts.allRules ? fullStepScript(workflow(), opts.event) : trackingStepScript(workflow(), opts.event);
+    const r = spawnSync('bash', ['-e', '-c', script], { cwd: repo, env: scratchEnv(), encoding: 'utf-8' });
     assert.ok(r.status === 0 || r.status === 1, `step script failed to run (status ${r.status}): ${r.stderr}`);
     return { status: r.status, output: `${r.stdout}${r.stderr}` };
   } finally {
@@ -404,3 +430,92 @@ for (const [name, fixture] of [
     assert.equal(r.status, 1, `the added line must reach the scan\n${r.output}`);
   });
 }
+
+// #649 follow-ups from the #648 audit.
+
+for (const attributes of ['*.ts binary\n', '*.ts -diff\n']) {
+  test.skipIf(!bashAndGit)(`security-scan: a PR-added .gitattributes (${attributes.trim()}) cannot hide the diff`, () => {
+    const r = runStep({
+      base: { 'src/provider.ts': 'provider.base.txt' },
+      change: { 'src/provider.ts': 'provider.adds-telemetry.txt' },
+      event: 'pull_request',
+      attributes,
+    });
+    assert.equal(r.status, 1, r.output);
+    assert.match(r.output, /Potential tracking code detected/);
+  });
+}
+
+test.skipIf(!bashAndGit)('security-scan: diff.suppressBlankEmpty cannot desync the parser and hide a later file', () => {
+  const r = runStep({
+    // Two blank context lines in a.ts; z.ts then has context before its
+    // added line, so a parser that skipped the blanks would run past it.
+    base: { 'src/a.ts': 'blank.base.txt', 'src/z.ts': 'tail.base.txt' },
+    change: { 'src/a.ts': 'blank.changed.txt', 'src/z.ts': 'tail.adds-eval.txt' },
+    event: 'pull_request',
+    config: [['diff.suppressBlankEmpty', 'true']],
+    allRules: true,
+  });
+  assert.equal(r.status, 1, r.output);
+  assert.match(r.output, /eval\(\) usage detected/);
+  assert.match(r.output, /^\d+:\+.*\beval\b/m, 'scan-input lines keep their + prefix');
+});
+
+test.skipIf(!bashAndGit)('security-scan: a PR with no merge base fails closed', () => {
+  const r = runStep({
+    base: { 'src/provider.ts': 'provider.base.txt' },
+    change: { 'src/provider.ts': 'provider.adds-telemetry.txt' },
+    event: 'pull_request',
+    unrelatedBase: true,
+  });
+  assert.equal(r.status, 1, r.output);
+  assert.match(r.output, /git diff against origin\/main failed/);
+});
+
+test.skipIf(!bashAndGit)('security-scan: an added ++ line reaches the scan input (not only the window)', () => {
+  // Only a SCAN_INPUT rule can catch this line; the window check ignores it.
+  const r = runStep({
+    base: { 'src/counter.ts': 'counter.base.txt' },
+    change: { 'src/counter.ts': 'counter.adds-plusplus-eval.txt' },
+    event: 'pull_request',
+    allRules: true,
+  });
+  assert.equal(r.status, 1, r.output);
+  assert.match(r.output, /eval\(\) usage detected/);
+  assert.match(r.output, /^\d+:\+\+\+.*\beval\b/m);
+});
+
+test.skipIf(!bashAndGit)('security-scan: "\\ No newline" markers are not counted and the last added line is kept', () => {
+  // The added line is the last body line of its hunk, between two
+  // "\\ No newline at end of file" markers, and another file follows.
+  const r = runStep({
+    base: { 'src/a.ts': 'nonl.base.txt' },
+    change: { 'src/a.ts': 'nonl.adds-eval.txt', 'src/b.ts': 'counter.base.txt' },
+    event: 'pull_request',
+    allRules: true,
+  });
+  assert.equal(r.status, 1, r.output);
+  assert.match(r.output, /eval\(\) usage detected/);
+  assert.doesNotMatch(r.output, /could not parse the diff/);
+});
+
+/** The DIFF_AWK program from the workflow. */
+function diffAwk(yaml: string): string {
+  const m = /DIFF_AWK='\n([\s\S]*?)\n\s*'\n/.exec(yaml);
+  assert.ok(m, 'DIFF_AWK program not found');
+  return m[1];
+}
+
+const awkAvailable = process.platform !== 'win32' && spawnSync('awk', ['BEGIN{}']).status === 0;
+
+test.skipIf(!awkAvailable)('security-scan: the diff parser fails on a line it cannot place inside a hunk', () => {
+  const program = diffAwk(workflow());
+  const run = (diff: string) => spawnSync('awk', ['-v', 'mode=added', program], { input: diff, env: scratchEnv(), encoding: 'utf-8' }).status;
+  const header = 'diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n';
+  assert.equal(run(`${header}@@ -1,2 +1,2 @@\n-a\n+b\n c\n`), 0, 'a well-formed hunk parses');
+  assert.equal(run(`${header}@@ -1,1 +1,1 @@\n-a\n+b\n\\ No newline at end of file\n`), 0, 'a no-newline marker is not a body line');
+  assert.equal(run(`${header}@@ -1,3 +1,3 @@\n-a\n+b\n\n c\n`), 0, 'an empty body line counts as context');
+  assert.equal(run(`${header}@@ -1,1 +1,1 @@\n-a\n?b\n`), 2, 'an unknown body line fails');
+  assert.equal(run(`${header}@@ -1,3 +1,3 @@\n-a\n+b\n c\n${header}@@ -1 +1 @@\n-x\n+y\n`), 2, 'a header inside an unfinished hunk fails');
+  assert.equal(run(`${header}@@ -1,3 +1,3 @@\n-a\n+b\n`), 2, 'counts left over at the end fail');
+});
