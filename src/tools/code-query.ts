@@ -21,7 +21,7 @@ interface ParsedClass {
 const EXT_PATTERNS: Record<string, { class: RegExp; method: RegExp; comment: RegExp }> = {
   '.ts': {
     class: /^\s*(export\s+)?(abstract\s+)?(class|interface)\s+(\w+)/m,
-    method: /^\s*(public|private|protected|static|\s)*(async\s+)?(\w+)\s*\(([^)]*)\)\s*:\s*([^{=]+)/gm,
+    method: /^\s*(public|private|protected|static|\s)*(async\s+)?(\w+)\s*\(([^)]*)\)\s*:\s*([^{=;\n]+)/gm,
     comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
   },
   '.js': {
@@ -46,7 +46,7 @@ const EXT_PATTERNS: Record<string, { class: RegExp; method: RegExp; comment: Reg
   },
   '.rs': {
     class: /^\s*(pub\s+)?(trait|struct|impl)\s+(\w+)/m,
-    method: /^\s*(pub\s+|fn\s+)?(fn)\s+(\w+)\s*\(([^)]*)\)\s*(->\s*[^{{]+)?/gm,
+    method: /^\s*(pub\s+|fn\s+)?(fn)\s+(\w+)\s*\(([^)]*)\)\s*(->\s*(?:\[[^\]\n]*\]|[^{;\n[])+)?/gm,
     comment: /\/\/.*|\/\/!.*|\/\*[\s\S]*?\*\//g,
   },
 };
@@ -82,10 +82,17 @@ function parseMethods(code: string, lang: string): ParsedMethod[] {
       const visibilityMatch = originalLine.match(/^\s*(public|private|protected|export)/);
       const visibility = visibilityMatch?.[1] || 'public';
       const isAsync = groups[0]?.includes('async') ? 'async ' : '';
-      const name = groups[groups.length - 2];
-      const params = groups[groups.length - 1];
-      const returnType = groups[groups.length - 1]?.includes(':') ?
-        originalLine.split(':').pop()?.trim().replace(/\{.*/, '') || 'any' : 'any';
+      // Group layout differs per language: the .ts pattern is
+      // (modifiers)(async)(name)(params)(returnType) — five groups — while the
+      // .js pattern is (async)(name)(params) — three. Using tail indexing for
+      // .ts picks the params group as the name and mislabels every method.
+      const name = lang === '.ts' ? groups[2] : groups[groups.length - 2];
+      const params = lang === '.ts' ? groups[3] : groups[groups.length - 1];
+      const returnType = lang === '.ts'
+        ? groups[4]?.trim() || 'any'
+        : groups[groups.length - 1]?.includes(':')
+          ? originalLine.split(':').pop()?.trim().replace(/\{.*/, '') || 'any'
+          : 'any';
       if (name && name !== 'async' && name !== 'constructor') {
         methods.push({ name, params: params || '', returnType: returnType || 'any', visibility, line });
       }
@@ -114,6 +121,10 @@ function parseMethods(code: string, lang: string): ParsedMethod[] {
     } else if (lang === '.rs') {
       const name = match[3];
       const params = match[4] || '';
+      // The .ts and .rs return-type groups stop at ';' and at end of line, so a
+      // signature-only member (interface/trait decl without a body) cannot
+      // swallow the members that follow it. The .rs group still accepts a ';'
+      // inside an array type such as [u8; 4].
       const returnType = match[5]?.trim().replace(/^->\s*/, '') || '()';
       const visibility = originalLine.trim().startsWith('pub') ? 'pub' : 'private';
       if (name && name !== 'new') {

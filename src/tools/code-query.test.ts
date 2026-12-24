@@ -82,20 +82,23 @@ describe('code_query — analysis output', () => {
       '}',
       '',
       'interface Shape {',
-      '  area(): number;',
+      '  area(): number',
+      '  perimeter(): number;',
       '}',
     ].join('\n');
     mocks.readFile.mockResolvedValue(src);
 
     const out = await exec({ path: 'models.ts' });
-    assert.match(out, /📄 models\.ts \(9 lines, \.ts\)/);
+    assert.match(out, /📄 models\.ts \(10 lines, \.ts\)/);
     assert.match(out, /📋 2 class\(s\):/);
     assert.match(out, /📦 UserService \(line 1\)/);
     assert.match(out, /📐 Shape \(line 7\)/);
-    // getUser is detected as a method bullet under UserService; Shape's
-    // signature-only member yields "(no methods detected)".
-    assert.match(out, /\n {4}• /);
-    assert.match(out, /\(no methods detected\)/);
+    assert.match(out, /• public getUser\(id: string\): string\n/);
+    // Signature-only interface members are detected like any other method.
+    // The return type stops at the line end (area has no ';') and at ';', so
+    // neither member swallows what follows it.
+    assert.match(out, /• public area\(\): number\n/);
+    assert.match(out, /• public perimeter\(\): number$/);
   });
 
   test('a Go file reports struct types and methods', async () => {
@@ -130,6 +133,140 @@ describe('code_query — analysis output', () => {
     const out = await exec({ path: 'vars.py' });
     assert.match(out, /No classes or functions detected\./);
   });
+
+  test('a TypeScript file reports real method names, params, and return types', async () => {
+    const src = [
+      'class Repo {',
+      '  private async load(id: string): Promise<string> {',
+      '    return id;',
+      '  }',
+      '  getName(): string { return "x"; }',
+      '  constructor(): void {}',
+      '}',
+      '',
+      'export class Empty {',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'repo.ts' });
+    // #481: pins the fixed group indexing — before the fix the params group was
+    // reported as the method name ("• private id: string(Promise<string> )").
+    assert.match(out, /• private load\(id: string\): Promise<string>/);
+    assert.match(out, /• public getName\(\): string/);
+    // Constructors are filtered like Python's __init__ and Rust's new.
+    assert.ok(!out.includes('constructor('));
+    // A memberless class still hits the "(no methods detected)" branch.
+    assert.match(out, /📦 Empty \(line 9\)/);
+    assert.match(out, /\(no methods detected\)/);
+  });
+
+  test('a Java file reports classes, interfaces, and typed methods', async () => {
+    const src = [
+      'public class Repo {',
+      '    public String getName(int idx) {',
+      '        return "x";',
+      '    }',
+      '    static int count() {',
+      '        return 0;',
+      '    }',
+      '}',
+      '',
+      'interface Shape {',
+      '    double area();',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'Repo.java' });
+    assert.match(out, /📄 Repo\.java \(12 lines, \.java\)/);
+    assert.match(out, /📋 2 class\(s\):/);
+    assert.match(out, /📦 Repo \(line 1\)/);
+    assert.match(out, /• public getName\(int idx\): String/);
+    assert.match(out, /• package count\(\): int/);
+    assert.match(out, /📐 Shape \(line 10\)/);
+    assert.match(out, /• package area\(\): double/);
+  });
+
+  test('a Rust file reports traits, structs, impls, and fn signatures', async () => {
+    const src = [
+      'pub trait Shape {',
+      '    fn area(&self) -> f64;',
+      '    fn scale(&mut self, k: f64);',
+      '    fn boxed(self) -> Box<Self>',
+      '        where Self: Sized;',
+      '}',
+      '',
+      'struct Point {',
+      '    x: f64,',
+      '}',
+      '',
+      'impl Point {',
+      '    pub fn new(x: f64) -> Point {',
+      '        Point { x }',
+      '    }',
+      '    fn norm(&self) -> f64 {',
+      '        self.x',
+      '    }',
+      '    fn bytes(&self) -> [u8; 4] {',
+      '        [0; 4]',
+      '    }',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'point.rs' });
+    assert.match(out, /📄 point\.rs \(22 lines, \.rs\)/);
+    assert.match(out, /⭐ Shape \(line 1\)/);
+    // #481: pins the bounded return-type capture — trait decls have no body,
+    // so without the fix the first bullet swallowed the following lines and
+    // the second signature-only member was never reported.
+    assert.match(out, /• private area\(&self\): f64\n/);
+    assert.match(out, /• private scale\(&mut self, k: f64\): \(\)\n/);
+    // A where clause on the next line is not part of the return type.
+    assert.match(out, /• private boxed\(self\): Box<Self>\n/);
+    assert.ok(!out.includes('where'));
+    assert.match(out, /🧱 Point \(line 8\)/);
+    assert.match(out, /📦 Point \(line 12\)/);
+    // `new` is the Rust constructor convention — filtered like __init__.
+    assert.ok(!out.includes('new(x: f64)'));
+    assert.match(out, /• private norm\(&self\): f64/);
+    // The ';' bound does not cut an array return type.
+    assert.match(out, /• private bytes\(&self\): \[u8; 4\]$/);
+  });
+
+  test('a Go file detects interface types', async () => {
+    const src = [
+      'package main',
+      '',
+      'type Reader interface {',
+      '    Read(p []byte) (n int, err error)',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'reader.go' });
+    assert.match(out, /📋 1 interface\(s\):/);
+    assert.match(out, /📐 Reader \(line 3\)/);
+  });
+
+  test('comments are stripped and __init__ is filtered for Python', async () => {
+    const src = [
+      '# def ghost(): pass',
+      'class Real:',
+      '    def __init__(self):',
+      '        pass',
+      '    async def fetch(self, url):',
+      '        pass',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'real.py' });
+    assert.match(out, /📦 Real \(line 2\)/);
+    assert.match(out, /• public fetch\(self, url\)/);
+    assert.ok(!out.includes('__init__'));
+    assert.ok(!out.includes('ghost'));
+  });
 });
 
 describe('code_query — argument and error contract', () => {
@@ -157,6 +294,14 @@ describe('code_query — argument and error contract', () => {
     await assert.rejects(
       exec({ path: 'gone.py' }),
       /Failed to analyze code: ENOENT/,
+    );
+  });
+
+  test('a non-Error read failure is stringified into the wrapped error', async () => {
+    mocks.readFile.mockRejectedValue('raw-string-failure');
+    await assert.rejects(
+      exec({ path: 'gone.py' }),
+      /Failed to analyze code: raw-string-failure/,
     );
   });
 
