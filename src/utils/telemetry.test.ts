@@ -3,7 +3,7 @@
 
 import { afterEach, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
-import { closeSync, constants as fsConstants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, copyFileSync, constants as fsConstants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,6 +38,7 @@ import {
   writeAll,
   TELEMETRY_WRITE_DEADLINE_MS,
   linuxCloseOnExec,
+  pathNamesDescriptor,
 } from './telemetry.js';
 import { ProviderFailoverError } from '../core/failover.js';
 
@@ -461,10 +462,17 @@ describe('descriptor handling', () => {
     assert.equal(parsed.engine.revision, SHA);
   });
 
-  test('a write failure is a stderr note, not an exception', () => {
+  /** A read-only descriptor on a temporary copy, never on a tracked file (#654). */
+  function readOnlyCopy(): number {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
+    const copy = join(dir, 'read-only.json');
+    copyFileSync(SCHEMA_PATH, copy);
+    return openSync(copy, 'r');
+  }
+
+  test('a write failure is a stderr note, not an exception', () => {
     // Any descriptor opened read-only refuses the write (EBADF).
-    const fd = openSync(SCHEMA_PATH, 'r');
+    const fd = readOnlyCopy();
     opened.push(fd);
     const notes: string[] = [];
     const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l), privatize: false });
@@ -485,7 +493,9 @@ describe('descriptor handling', () => {
   });
 
   test.skipIf(process.platform !== 'linux')('linux: a read-only descriptor is never upgraded to writable', () => {
-    const fd = openSync(SCHEMA_PATH, 'r');
+    // A temporary copy: with the read-only guard broken, the sink would
+    // append its line to whatever file this is (#654).
+    const fd = readOnlyCopy();
     opened.push(fd);
     const sizeBefore = fstatSync(fd).size;
     const notes: string[] = [];
@@ -515,6 +525,62 @@ describe('descriptor handling', () => {
     opened.push(fd);
     assert.equal(linuxCloseOnExec(fd), true);
     assert.equal(linuxCloseOnExec(fd, join(tmpdir(), 'scc-no-fdinfo-dir')), null);
+  });
+
+  /** A fake /proc/self/fdinfo entry saying `fd` has these octal flags. */
+  function fakeFdinfo(fd: number, flags: string): void {
+    const info = join(dir, 'fdinfo');
+    mkdirSync(info, { recursive: true });
+    writeFileSync(join(info, String(fd)), `pos:\t0\nflags:\t${flags}\nmnt_id:\t1\n`);
+    setFdinfoDirForTests(info);
+  }
+
+  // #654 audit finding 1: the character-device keep path.
+  test.skipIf(process.platform !== 'linux')('linux: a character device keeps its number, is written, and an inheritable one is noted', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
+    const fd = openSync('/dev/null', 'w');
+    opened.push(fd);
+    // O_WRONLY without O_CLOEXEC: what a launcher's `40>/dev/null` looks like.
+    fakeFdinfo(fd, '0100001');
+    const notes: string[] = [];
+    try {
+      const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
+      assert.equal(sink.enabled, true, notes.join('\n'));
+      assert.doesNotThrow(() => fstatSync(fd), 'a character device is never reopened, so its number is never closed');
+      assert.equal(sink.flush(0), true);
+    } finally {
+      setFdinfoDirForTests(null);
+    }
+    assert.deepEqual(notes, [
+      `scc: telemetry descriptor ${fd} (--telemetry-fd) is inheritable by tool children (it keeps its number: a socket, character device or read-only file); pass a write-only pipe or a writable file, or a number below 16`,
+    ]);
+  });
+
+  test.skipIf(process.platform !== 'linux')('linux: a close-on-exec character device is kept without a note', () => {
+    const fd = openSync('/dev/null', 'w'); // Node opens every file O_CLOEXEC
+    opened.push(fd);
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
+    assert.equal(sink.enabled, true);
+    assert.doesNotThrow(() => fstatSync(fd));
+    assert.deepEqual(notes, []);
+  });
+
+  // #654 audit finding 5: the note for a kept read-only file must not tell
+  // the launcher to "pass a file" when it already did.
+  test.skipIf(process.platform !== 'linux')('linux: an inheritable read-only file is noted with advice that fits it', () => {
+    const fd = readOnlyCopy();
+    opened.push(fd);
+    fakeFdinfo(fd, '0100000'); // O_RDONLY without O_CLOEXEC
+    const notes: string[] = [];
+    try {
+      const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
+      assert.equal(sink.flush(0), false);
+    } finally {
+      setFdinfoDirForTests(null);
+    }
+    assert.match(notes[0] ?? '', /is inheritable by tool children \(it keeps its number: a socket, character device or read-only file\); pass a write-only pipe or a writable file/);
+    assert.match(notes[1] ?? '', /telemetry write to descriptor \d+ failed/);
   });
 
   test('a throwing source still yields a valid (empty-run) summary', () => {
@@ -786,5 +852,90 @@ describe('review round 3 follow-ups', () => {
       closeSync(fd);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('artifact paths naming the telemetry descriptor (#654)', () => {
+  let dir = '';
+  const opened: number[] = [];
+  afterEach(() => {
+    for (const fd of opened.splice(0)) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = '';
+  });
+
+  test.skipIf(process.platform === 'win32')('pathNamesDescriptor: every spelling of this process\'s descriptor N', () => {
+    for (const path of ['/dev/fd/4', '/proc/self/fd/4', '/proc/thread-self/fd/4', `/proc/${process.pid}/fd/4`,
+      '/proc/self/task/1/fd/4', '/dev/./fd/4', '//dev/fd/4', '/dev/fd/../fd/4', '/dev/fd/4/']) {
+      assert.equal(pathNamesDescriptor(path, 4), true, path);
+    }
+    assert.equal(pathNamesDescriptor('fd/4', 4, '/dev'), true, 'relative to cwd');
+    assert.equal(pathNamesDescriptor('../dev/fd/4', 4, '/tmp'), true, 'relative with ..');
+  });
+
+  test.skipIf(process.platform === 'win32')('pathNamesDescriptor: other numbers, other processes and plain files are not it', () => {
+    const otherPid = process.pid === 1 ? 2 : 1;
+    for (const path of ['/dev/fd/40', '/dev/fd/04', '/dev/fd/3', `/proc/${otherPid}/fd/4`, '/tmp/fd/4', '/dev/fd', 'run-manifest.json', '4']) {
+      assert.equal(pathNamesDescriptor(path, 4, '/tmp'), false, path);
+    }
+    assert.equal(pathNamesDescriptor('fd/4', 4, '/tmp'), false);
+  });
+
+  test.skipIf(process.platform !== 'linux')('pathNamesDescriptor: through a symlinked directory or a symlink chain', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
+    symlinkSync('/dev/fd', join(dir, 'fds'));
+    symlinkSync('/proc/self/fd/7', join(dir, 'direct'));
+    symlinkSync(join(dir, 'direct'), join(dir, 'chained'));
+    symlinkSync(join(dir, 'chained'), join(dir, 'loop-a'));
+    symlinkSync(join(dir, 'loop-b'), join(dir, 'loop-b-target'));
+    symlinkSync(join(dir, 'loop-b-target'), join(dir, 'loop-b'));
+    writeFileSync(join(dir, '7'), 'not a descriptor');
+    assert.equal(pathNamesDescriptor(join(dir, 'fds', '7'), 7), true, 'directory symlink to /dev/fd');
+    assert.equal(pathNamesDescriptor(join(dir, 'direct'), 7), true, 'file symlink to /proc/self/fd/7');
+    assert.equal(pathNamesDescriptor(join(dir, 'loop-a'), 7), true, 'a chain of symlinks');
+    assert.equal(pathNamesDescriptor(join(dir, 'direct'), 8), false);
+    assert.equal(pathNamesDescriptor(join(dir, 'loop-b'), 7), false, 'a symlink loop terminates');
+    assert.equal(pathNamesDescriptor(join(dir, '7'), 7), false, 'a regular file named 7');
+  });
+
+  test('vetArtifactPath refuses a path naming the telemetry number with one stderr note', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
+    const fd = openSync(join(dir, 'telemetry.jsonl'), 'w+');
+    opened.push(fd);
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l), privatize: false });
+    assert.equal(sink.vetArtifactPath('--summary-file', 'run-manifest.json'), 'run-manifest.json');
+    assert.equal(sink.vetArtifactPath('--audit-log', undefined), undefined);
+    assert.equal(sink.vetArtifactPath('--output-file', `/dev/fd/${fd + 1}`), `/dev/fd/${fd + 1}`);
+    assert.deepEqual(notes, []);
+    if (process.platform === 'win32') return;
+    assert.equal(sink.vetArtifactPath('--summary-file', `/dev/fd/${fd}`), undefined);
+    assert.equal(sink.vetArtifactPath('--audit-log', `/proc/self/fd/${fd}`, '/'), undefined);
+    assert.deepEqual(notes, [
+      `scc: --summary-file /dev/fd/${fd} names the telemetry descriptor ${fd} (--telemetry-fd); refused, nothing is written there`,
+      `scc: --audit-log /proc/self/fd/${fd} names the telemetry descriptor ${fd} (--telemetry-fd); refused, nothing is written there`,
+    ]);
+  });
+
+  test.skipIf(process.platform !== 'linux')('vetArtifactPath checks the number the launcher passed, not the private copy', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
+    const fd = openSync(join(dir, 'telemetry.jsonl'), 'w');
+    opened.push(fd);
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, source: TELEMETRY_FD_ENV, stderr: (l) => notes.push(l) });
+    assert.throws(() => fstatSync(fd), 'the inherited number was closed (#652)');
+    assert.equal(sink.vetArtifactPath('--output-file', `/dev/fd/${fd}`), undefined);
+    assert.match(notes.join('\n'), new RegExp(`names the telemetry descriptor ${fd} \\(${TELEMETRY_FD_ENV}\\)`));
+    assert.equal(sink.flush(0), true, 'telemetry itself is unaffected');
+    assert.equal(readFileSync(join(dir, 'telemetry.jsonl'), 'utf-8').split('\n').filter(Boolean).length, 1);
+  });
+
+  test('a disabled sink refuses nothing', () => {
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd: null, stderr: (l) => notes.push(l) });
+    assert.equal(sink.vetArtifactPath('--summary-file', '/dev/fd/4'), '/dev/fd/4');
+    assert.deepEqual(notes, []);
   });
 });

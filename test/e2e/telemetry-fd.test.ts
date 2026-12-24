@@ -366,9 +366,10 @@ describe('--telemetry-fd: launcher-owned descriptor tolerance', () => {
   });
 
   // Tool children do not inherit descriptor 3. This holds even without scc's
-  // reopen: Node already marks inherited descriptors close-on-exec, and a
-  // stdio 'pipe' is a socketpair, which the reopen keeps as is. The reopen
-  // itself is covered by the real-FIFO tests below. Same-uid code can still
+  // reopen: at startup libuv marks descriptors 0-15 close-on-exec (higher
+  // numbers only in a contiguous run after them), and a stdio 'pipe' is a
+  // socketpair, which the reopen keeps as is. A high number after a gap is
+  // covered by the #652 tests below, and the reopen by the real-FIFO tests. Same-uid code can still
   // reach the descriptor through /proc (see the trust model in
   // docs/non-interactive-mode.md); this only checks inheritance.
   linux('tool children do not inherit descriptor 3', async () => {
@@ -647,6 +648,72 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     assert.equal(r.code, 10, describeFdRun(r));
     assert.match(r.stderr, /telemetry descriptor 40 \(--telemetry-fd\) is inheritable by tool children/);
     assert.equal(telemetryOf(r).exitKind, 'no_changes');
+  });
+
+  // #654 audit finding 1: a character device cannot be reopened either, so
+  // it keeps its number; on a high number after a gap it stays inheritable
+  // and scc says so.
+  linux('a high character device descriptor keeps its number and is reported as inheritable', async () => {
+    const { ws, provider } = await fixture([
+      { kind: 'message', toolCalls: [{ name: 'run_shell', arguments: { command: 'ls -l /proc/self/fd > fds.txt; echo done' } }] },
+      { kind: 'message', toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'a' } }] },
+      { kind: 'message', content: 'Done.' },
+    ], 'Create a.txt.');
+    const devNull = openSync('/dev/null', 'w');
+    cleanups.push(() => closeSync(devNull));
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '40'], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl })),
+        stdio: stdioWith(devNull, 40),
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolvePromise({ code, signal, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw: '' });
+      });
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 0, describeFdRun(r));
+    assert.match(r.stderr, /telemetry descriptor 40 \(--telemetry-fd\) is inheritable by tool children \(it keeps its number/);
+    assert.doesNotMatch(r.stderr, /telemetry (?:skipped|write)/, 'the line was written to the device');
+    // Kept, not reopened and closed: the child inherits the very number.
+    const listing = await readFile(join(ws, 'fds.txt'), 'utf-8');
+    assert.match(listing, / 40 -> \/dev\/null/, `the kept number reaches the child\n${listing}`);
+  });
+
+  // #654 audit finding 2: with the telemetry number closed at startup, an
+  // artifact path naming it used to lose the manifest silently (exit 0,
+  // nothing on stderr), or land in whatever scc-internal descriptor reused
+  // the number. scc now refuses such paths with a stderr note; the other
+  // artifacts and the line are unaffected.
+  linux('artifact paths naming the telemetry descriptor are refused with a stderr note', async () => {
+    const fifo = makeFifo();
+    cleanups.push(fifo.dispose);
+    const { ws, provider } = await fixture([
+      { kind: 'message', toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'a' } }] },
+      { kind: 'message', content: 'Done.' },
+    ], 'Create a.txt.');
+    const r = await runWithFifo({
+      args: ['chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '4',
+        '--summary-file', '/dev/fd/4', '--audit-log', '/proc/self/fd/4', '--output-file', 'run-manifest.json'],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl }),
+      fifo,
+      fd: 4,
+    });
+    assert.equal(r.code, 0, describeFdRun(r));
+    assert.match(r.stderr, /scc: --summary-file \/dev\/fd\/4 names the telemetry descriptor 4 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.match(r.stderr, /scc: --audit-log \/proc\/self\/fd\/4 names the telemetry descriptor 4 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.doesNotMatch(r.stderr, /--output-file/);
+    const manifest = JSON.parse(await readFile(join(ws, 'run-manifest.json'), 'utf-8'));
+    assert.equal(manifest.exit_reason, lastManifest(r.stdout).exit_reason, 'a path that does not name the descriptor is still written');
+    assert.equal(telemetryOf(r).exitKind, 'success');
   });
 
   linux('a full FIFO is retried until the reader drains it (EAGAIN), and the line arrives whole', async () => {

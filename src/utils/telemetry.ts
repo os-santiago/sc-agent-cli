@@ -19,8 +19,8 @@
 //   * never fatal: an unusable descriptor is reported once on stderr and
 //     telemetry is skipped — the run and its exit code are unaffected.
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, statSync, writeSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES, classifyError } from './exit-codes.js';
 import { ProviderFailoverError } from '../core/failover.js';
@@ -679,6 +679,42 @@ export function linuxCloseOnExec(fd: number, fdinfoDir = linuxFdinfoDir): boolea
   }
 }
 
+/**
+ * Whether `path` names descriptor `fd` of this process (#654): `/dev/fd/<fd>`,
+ * `/proc/self/fd/<fd>`, `/proc/thread-self/fd/<fd>`, `/proc/<own pid>/fd/<fd>`
+ * or a task's fd directory. Relative paths are resolved against `cwd`. A
+ * directory that resolves to one of those (for example a symlink to
+ * /dev/fd) counts, and so does a symlink chain whose target names one. The
+ * kernel rejects leading zeros in fd names, so `/dev/fd/04` is not fd 4.
+ *
+ * The check is lexical on purpose: once scc has closed the telemetry number,
+ * `/proc/self/fd/<fd>` no longer exists (or is a different descriptor), so
+ * resolving the full path would miss exactly the case it guards.
+ */
+export function pathNamesDescriptor(path: string, fd: number, cwd: string = process.cwd()): boolean {
+  const fdDir = new RegExp(`^/(?:dev/fd|proc/(?:self|thread-self|${process.pid})(?:/task/\\d+)?/fd)$`);
+  let current = resolve(cwd, path);
+  // Bounded like the kernel's own symlink limit.
+  for (let hop = 0; hop < 40; hop++) {
+    if (basename(current) === String(fd)) {
+      const dir = dirname(current);
+      if (fdDir.test(dir)) return true;
+      try {
+        if (fdDir.test(realpathSync(dir))) return true;
+      } catch { /* no such directory: not a descriptor path */ }
+    }
+    let target: string;
+    try {
+      if (!lstatSync(current).isSymbolicLink()) return false;
+      target = readlinkSync(current);
+    } catch {
+      return false;
+    }
+    current = resolve(dirname(current), target);
+  }
+  return false;
+}
+
 /** Targets of every descriptor this process holds, from /proc/self/fd (Linux), or null. */
 function linuxDescriptorTargets(): Map<number, string> | null {
   try {
@@ -900,6 +936,8 @@ export interface TelemetrySinkOptions {
  */
 export class TelemetrySink {
   private fd: number | null;
+  /** The number the launcher passed; closed at startup on Linux (#652). */
+  private readonly requestedFd: number | null;
   private written = false;
   private readonly startedAt: number;
   private readonly now: () => number;
@@ -915,6 +953,7 @@ export class TelemetrySink {
     this.stderr = options.stderr ?? ((line) => { try { process.stderr.write(line + '\n'); } catch { /* stderr gone */ } });
     this.label = options.source ?? '--telemetry-fd';
     this.fd = options.fd;
+    this.requestedFd = options.fd;
     if (this.fd !== null) {
       try {
         fstatSync(this.fd);
@@ -936,9 +975,11 @@ export class TelemetrySink {
         this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) ${result.skip}; telemetry skipped`);
       }
       if (result.fd !== null && result.fd === this.fd && process.platform === 'linux' && linuxCloseOnExec(result.fd) === false) {
-        // A socket or character device kept at its inherited number. Node
-        // cannot mark it close-on-exec, so spawned children inherit it.
-        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is inheritable by tool children; pass a pipe or file, or a number below 16`);
+        // A descriptor kept at its inherited number: a socket, a character
+        // device or a read-only file (which is never reopened, so the write
+        // fails and is reported). Node cannot mark it close-on-exec, so
+        // spawned children inherit it.
+        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is inheritable by tool children (it keeps its number: a socket, character device or read-only file); pass a write-only pipe or a writable file, or a number below 16`);
       }
       this.fd = result.fd;
     }
@@ -953,6 +994,22 @@ export class TelemetrySink {
 
   get enabled(): boolean {
     return this.fd !== null && !this.written;
+  }
+
+  /**
+   * Vet an artifact path (`--summary-file`, `--output-file`, `--audit-log`)
+   * against the telemetry descriptor (#654). A path naming the telemetry
+   * number (`/dev/fd/<n>`, `/proc/self/fd/<n>`, ...) is refused with a stderr
+   * note and undefined is returned, so nothing is written there. On Linux
+   * that number is closed at startup and can be reused for one of scc's own
+   * descriptors; elsewhere the artifact would interleave with the line.
+   * Any other path is returned unchanged.
+   */
+  vetArtifactPath(flag: string, path: string | undefined, cwd: string = process.cwd()): string | undefined {
+    if (path === undefined || path === '' || this.fd === null || this.requestedFd === null) return path;
+    if (!pathNamesDescriptor(path, this.requestedFd, cwd)) return path;
+    this.stderr(`scc: ${flag} ${path} names the telemetry descriptor ${this.requestedFd} (${this.label}); refused, nothing is written there`);
+    return undefined;
   }
 
   setSource(source: () => TelemetryRunData | null): void {

@@ -62,6 +62,17 @@ program
   .option('--prompt-file <path>', 'Read the prompt from a file (use "-" to read from stdin). Mutually exclusive with the prompt argument.')
   .action(async (prompt: string | undefined, options) => {
     try {
+      // #654: an artifact path naming the telemetry descriptor is refused
+      // with a stderr note. On Linux that number is closed at startup and can
+      // be reused for one of scc's own descriptors, so the manifest or audit
+      // log would be lost or land somewhere else.
+      const telemetrySink = getTelemetrySink();
+      if (telemetrySink) {
+        options.summaryFile = telemetrySink.vetArtifactPath('--summary-file', options.summaryFile);
+        options.outputFile = telemetrySink.vetArtifactPath('--output-file', options.outputFile);
+        options.auditLog = telemetrySink.vetArtifactPath('--audit-log', options.auditLog);
+      }
+
       // --devcontainer (#421): execute the agent loop inside the repo
       // devcontainer via `devcontainer up` + `devcontainer exec`. Runs BEFORE
       // prompt-file resolution so a `--prompt-file -` stdin stream passes
