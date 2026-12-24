@@ -5,6 +5,7 @@ import { resolveRole, resolveRolePipeline, phasePolicy, runRolePipeline } from '
 import { writeFileTool } from '../tools/write-file.js';
 import { estimateTokens } from '../utils/token-tracker.js';
 import type { Message } from './types.js';
+import { RunTelemetry } from '../utils/telemetry.js';
 
 test('Agent.run forwards configured non-streaming mode to the provider', async () => {
   const agent = new Agent({
@@ -1018,4 +1019,22 @@ test('Agent.run re-prompts on unrecoverable action markup, then executes the str
 
   mock.mockRestore();
   writeSpy.mockRestore();
+});
+
+test('#640 agents built from the same options share one telemetry collector', async () => {
+  const telemetry = new RunTelemetry();
+  const options = {
+    workspaceRoot: process.cwd(), quiet: true, autoApprove: true, telemetry,
+    config: { model: { provider: 'openai-compatible' as const, baseUrl: 'http://test.api/v1', model: 'test', stream: false } },
+  };
+  const first = new Agent(options);
+  vi.spyOn(first.provider, 'chatCompletion').mockResolvedValue({ content: 'done' });
+  await first.run('test');
+  // A /reload or /model swap rebuilds the agent from `...options`.
+  const second = new Agent({ ...options });
+  assert.equal(second.telemetry, telemetry);
+  const snap = second.telemetry.snapshot();
+  assert.equal(snap.runStarted, true);
+  assert.equal(snap.stepCount, 1);
+  assert.equal(new Agent({ ...options, telemetry: undefined }).telemetry === telemetry, false);
 });

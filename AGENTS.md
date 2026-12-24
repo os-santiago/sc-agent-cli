@@ -59,6 +59,7 @@
 - **`src/utils/checkpoint.ts`**: Execution state checkpointing for crash recovery
 - **`src/utils/secure-fs.ts`**: Owner-only persistence (#475) — `writeFileSecure[Sync]`/`appendFileSecureSync` write files 0600 (and tighten pre-existing loose files), `ensureSecureDir[Sync]` creates dirs 0700 and repairs the `~/.sc-agent` chain, `warnOnLoosePermissions` warns + repairs on load (used by `loadConfig` for the global `config.json`). POSIX-only; no-ops on Windows.
 - **`src/utils/run-manifest.ts`**: Machine-readable run manifest builder/emitter for headless batch runs (`--output-format json`, `--summary-file`, `--output-file`)
+- **`src/utils/telemetry.ts`**: Run summary v2 (#640) — content-free telemetry written once from the process `exit` event to a launcher-owned descriptor (`--telemetry-fd`/`SC_TELEMETRY_FD`): `RunTelemetry` collector (per-step tokens/request bytes/model wait, per-tool ok/error/refused, refused writes, rewrites histogram), `TelemetrySink` (fd validation, Linux non-blocking close-on-exec copy that replaces the inherited number, which is closed so tool/MCP children never inherit it (#652), config-fd and runtime-internal fd refusal, early SIGINT/SIGTERM exit, 32 KiB bound, never fatal; an unauthenticated self-report, not a security boundary); schema in `schemas/run-telemetry.v2.schema.json`
 - **`src/utils/sandbox.ts`**: Opt-in `run_shell` sandbox (#423) — `sandbox` config block, bwrap backend on Linux (mount/net namespaces, `--seccomp`), degraded egress-proxy mode elsewhere; violations surface as `[SANDBOX_VIOLATION]` tool errors + `sandbox_violation` audit events + manifest `sandbox`/`sandbox_violations` fields
 - **`src/utils/sandbox-proxy.ts`**: Loopback egress-filter proxy enforcing `sandbox.egressAllowlist` (CONNECT + HTTP forward)
 - **`src/utils/sandbox-seccomp.ts`**: cBPF denylist generator for bwrap `--seccomp` (x86_64) + `seccompProfile` blob loader
@@ -163,7 +164,7 @@
 - **`collectFiles` depth limit**: Max 20 directory depth to prevent stack overflow on deeply nested trees
 - **`unlinkSync` error propagation**: Logs warning with error message instead of silent catch during cleanup
 - **`web-fetch` redirect limit**: `redirect: 'manual'` with counter (max 10), prevents infinite redirect loops
-- **`edit-file` error distinction**: Distinguishes malformed patch (missing `@@` headers) from content mismatch; shows first 10 lines of patch on failure
+- **`edit-file` error distinction**: Strictly validates single-file unified diffs, hunk counts, integer anchors, non-overlapping ordered ranges and EOF markers before applying; distinguishes invalid format, content mismatch and unchanged output. Failed/no-op patches do not write. Anchors beyond the source are rejected before offset search to bound work. EOF edits require exact current source positions; line endings and literal escapes are preserved. Uses pinned `diff@8.0.4` with bundled types and upstream parser denial-of-service fixes. Agents must read the current file before retrying (#625).
 - **Sensitive key redaction**: Expanded key patterns (25+ keys: `passwd`, `accessToken`, `refreshToken`, `jwt`, `sshKey`, `credentials`, etc.)
 - **History persistence warnings**: All silent catch blocks for history/input persistence now show yellow warning on failure
 

@@ -14,7 +14,7 @@ Runs on: Push to main, Pull Requests, Daily at 2 AM UTC
 - ✅ **Dependency Vulnerability Scan** - npm audit for vulnerable packages
 - ✅ **CodeQL Analysis** - Advanced security pattern detection
 - ✅ **Malware & Backdoor Detection** - Custom pattern matching for:
-  - Tracking/telemetry code
+  - Tracking/telemetry that sends data off the machine (analytics SDKs, beacons, telemetry next to network calls, telemetry endpoints)
   - Data exfiltration attempts
   - Base64 obfuscation
   - eval() usage
@@ -56,6 +56,36 @@ Runs on: All Pull Requests
 - No phone-home
 - No usage tracking
 - No crash reporting without consent
+- No telemetry that leaves the machine: no network calls carrying usage or
+  run data, no analytics or tracking SDKs, no telemetry endpoints, collectors
+  or hostnames
+
+**Allowed:** a content-free run summary that scc writes locally to a file
+descriptor the invoking process opened and passes in (`--telemetry-fd` /
+`SC_TELEMETRY_FD`, #640). scc itself makes no network call for it. It is off
+unless the caller asks for it, contains only counts, durations and closed
+enums (no paths, contents, prompts or secrets), and goes only where the
+caller directs it. It is in the same category as `--summary-file`.
+
+The `Malware & Backdoor Detection` job has a tripwire for this boundary. It is
+a keyword heuristic, and review remains the real control. It flags:
+
+- analytics and tracking SDKs and beacons, and any `@opentelemetry/` package;
+- telemetry endpoint, collector, ingest, host, URL, DSN, server, address or
+  port settings, and URLs whose address names telemetry;
+- the word *telemetry* within three lines (before or after) of a network
+  egress call. These include `fetch`, `axios`, `http(s).request/get/post`,
+  network modules (`http`, `https`, `http2`, `net`, `dgram`, `tls`, `dns`)
+  imported or required with or without `node:`, the `got`, `ky`,
+  `superagent`, `needle` and `request` clients, `curl`/`wget`, `dns.`,
+  `/dev/tcp`, `XMLHttpRequest`, `WebSocket`, `undici`, `.connect(`, and
+  `host:port` literals.
+
+Bare URL literals are not counted as egress. Data sent through a wrapper
+function further than three lines from the call, or through an obfuscated
+call, is not caught; that is what review is for. Positive and negative
+fixtures live in `test/fixtures/security-scan/`, and
+`src/security-scan-workflow.test.ts` runs them with `grep -E`.
 
 ### 🛡️ Data Exfiltration
 - No unauthorized network requests
@@ -132,7 +162,7 @@ If you discover a security vulnerability, please report it via:
 - Disable security features
 - Add external dependencies without review
 - Bypass permission checks
-- Add tracking/telemetry code
+- Add tracking or telemetry that sends data off the machine
 
 ---
 
@@ -148,6 +178,24 @@ If you discover a security vulnerability, please report it via:
 - GPL-2.0, GPL-3.0 (copyleft)
 - AGPL-3.0 (copyleft)
 - Proprietary/Commercial
+
+### Temporary development-tool override
+
+`package.json` pins `minimatch` to `11.0.8` through npm overrides because the
+current ESLint and TypeScript-ESLint parents request the affected 10.x line.
+This resolves [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)
+without changing SCC runtime dependencies. The patched version also includes
+the subsequent wildcard compile-time fix released in 11.0.7.
+
+The exception to the license list above is limited to development-only
+`minimatch` and its required `@isaacs/nonrecursive-glob-match` dependency,
+both distributed under `BlueOak-1.0.0`. Retain their license notices.
+
+Remove the override when the lint-tool parents resolve patched versions without
+it. Any update must pass a clean `npm ci`, `npm ls minimatch`, build, unit/coverage
+and CLI smoke tests, plus a direct ESLint comparison against the base revision.
+The advisory applies to pattern preprocessing with `optimizationLevel >= 2`;
+this dependency finding does not establish exploitation in SCC's runtime.
 
 ---
 
