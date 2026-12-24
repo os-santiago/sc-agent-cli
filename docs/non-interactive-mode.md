@@ -251,9 +251,20 @@ Guarantees:
   marks only descriptors 0–15, plus any contiguous run of open descriptors
   after them, close-on-exec at startup; closing the number is what keeps a
   higher one, such as `--telemetry-fd 40`, out of children. Do not also name
-  the telemetry number elsewhere on the command line (for example
-  `--summary-file /dev/fd/<n>`): it is closed at startup. It is not a
-  security boundary (see the trust model below).
+  the telemetry number elsewhere on the command line: it is closed at
+  startup, and the number can be reused for one of scc's own descriptors.
+  An artifact path that names it (`--summary-file`, `--output-file` or
+  `--audit-log` resolving, as the kernel would, to `/dev/fd/<n>` or
+  `/proc/<scc pid or thread id>/fd/<n>`, including through symlinks and
+  `..`) is refused with a stderr note, such as `scc: --summary-file
+  /dev/fd/4 names the telemetry descriptor 4 (--telemetry-fd); refused,
+  nothing is written there`; the run and the other artifacts are unchanged
+  (#654). This holds even when telemetry refuses the descriptor (for
+  example because it is the config file, which stays open), and a
+  `--devcontainer` run drops every occurrence of a refused option from the
+  inner run's arguments. The check runs once at startup: a symlink swapped
+  in afterwards is not covered. It is not a security boundary (see the
+  trust model below).
   - Pipes must be write-only. A descriptor that can also read, such as a
     FIFO opened with `exec 5<>fifo` (`O_RDWR`), is refused with a stderr
     note. A refused descriptor is never closed.
@@ -264,9 +275,10 @@ Guarantees:
     does any descriptor on macOS or Windows. A Node launcher's
     `stdio: 'pipe'` is a socketpair. The write to these can block until the
     launcher reads, so read concurrently (consumer contract, item 1). On
-    Linux, if such a descriptor is still inheritable (a number above 15
-    after a gap), scc says so on stderr and children can inherit it: pass a
-    pipe or file, or a number below 16.
+    Linux, if such a descriptor, or a kept read-only file, is still
+    inheritable (a number above 15 after a gap), scc says so on stderr and
+    children can inherit it: pass a write-only pipe or a writable file, or a
+    number below 16.
 - **Delegation.** With `--devcontainer`, a host process that delegates the
   run into the container writes no summary (record it as unavailable).
 - **Additive.** The stdout manifest and `--summary-file` keep their v1 shape.

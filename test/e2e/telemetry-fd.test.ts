@@ -366,9 +366,10 @@ describe('--telemetry-fd: launcher-owned descriptor tolerance', () => {
   });
 
   // Tool children do not inherit descriptor 3. This holds even without scc's
-  // reopen: Node already marks inherited descriptors close-on-exec, and a
-  // stdio 'pipe' is a socketpair, which the reopen keeps as is. The reopen
-  // itself is covered by the real-FIFO tests below. Same-uid code can still
+  // reopen: at startup libuv marks descriptors 0-15 close-on-exec (higher
+  // numbers only in a contiguous run after them), and a stdio 'pipe' is a
+  // socketpair, which the reopen keeps as is. A high number after a gap is
+  // covered by the #652 tests below, and the reopen by the real-FIFO tests. Same-uid code can still
   // reach the descriptor through /proc (see the trust model in
   // docs/non-interactive-mode.md); this only checks inheritance.
   linux('tool children do not inherit descriptor 3', async () => {
@@ -647,6 +648,144 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     assert.equal(r.code, 10, describeFdRun(r));
     assert.match(r.stderr, /telemetry descriptor 40 \(--telemetry-fd\) is inheritable by tool children/);
     assert.equal(telemetryOf(r).exitKind, 'no_changes');
+  });
+
+  // #654 audit finding 1: a character device cannot be reopened either, so
+  // it keeps its number; on a high number after a gap it stays inheritable
+  // and scc says so.
+  linux('a high character device descriptor keeps its number and is reported as inheritable', async () => {
+    const { ws, provider } = await fixture([
+      { kind: 'message', toolCalls: [{ name: 'run_shell', arguments: { command: 'ls -l /proc/self/fd > fds.txt; echo done' } }] },
+      { kind: 'message', toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'a' } }] },
+      { kind: 'message', content: 'Done.' },
+    ], 'Create a.txt.');
+    const devNull = openSync('/dev/null', 'w');
+    cleanups.push(() => closeSync(devNull));
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '40'], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl })),
+        stdio: stdioWith(devNull, 40),
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolvePromise({ code, signal, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw: '' });
+      });
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 0, describeFdRun(r));
+    assert.match(r.stderr, /telemetry descriptor 40 \(--telemetry-fd\) is inheritable by tool children \(it keeps its number/);
+    assert.doesNotMatch(r.stderr, /telemetry (?:skipped|write)/, 'the line was written to the device');
+    // Kept, not reopened and closed: the child inherits the very number.
+    const listing = await readFile(join(ws, 'fds.txt'), 'utf-8');
+    assert.match(listing, / 40 -> \/dev\/null/, `the kept number reaches the child\n${listing}`);
+  });
+
+  // #654 audit finding 2: with the telemetry number closed at startup, an
+  // artifact path naming it used to lose the manifest silently (exit 0,
+  // nothing on stderr), or land in whatever scc-internal descriptor reused
+  // the number. scc now refuses such paths with a stderr note; the other
+  // artifacts and the line are unaffected.
+  linux('artifact paths naming the telemetry descriptor are refused with a stderr note', async () => {
+    const fifo = makeFifo();
+    cleanups.push(fifo.dispose);
+    const { ws, provider } = await fixture([
+      { kind: 'message', toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'a' } }] },
+      { kind: 'message', content: 'Done.' },
+    ], 'Create a.txt.');
+    const r = await runWithFifo({
+      args: ['chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '4',
+        '--summary-file', '/dev/fd/4', '--audit-log', '/proc/self/fd/4', '--output-file', 'run-manifest.json'],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl }),
+      fifo,
+      fd: 4,
+    });
+    assert.equal(r.code, 0, describeFdRun(r));
+    assert.match(r.stderr, /scc: --summary-file \/dev\/fd\/4 names the telemetry descriptor 4 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.match(r.stderr, /scc: --audit-log \/proc\/self\/fd\/4 names the telemetry descriptor 4 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.doesNotMatch(r.stderr, /--output-file/);
+    const manifest = JSON.parse(await readFile(join(ws, 'run-manifest.json'), 'utf-8'));
+    assert.equal(manifest.exit_reason, lastManifest(r.stdout).exit_reason, 'a path that does not name the descriptor is still written');
+    assert.equal(telemetryOf(r).exitKind, 'success');
+  });
+
+  // CodeRabbit on #655: a descriptor telemetry refuses (here the config
+  // file) stays open, so an artifact path naming it would overwrite the
+  // config. The veto applies to the requested number regardless.
+  linux('an artifact path naming a refused telemetry descriptor (the config file) is refused too', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    // One descriptor for create, write and read-back: the path is never
+    // reopened, so the check below reads exactly the file scc was handed.
+    const cfgText = '{\n  "permissions": {}\n}\n';
+    const cfgFd = openSync(join(ws, 'launcher-config.json'), 'wx+');
+    cleanups.push(() => closeSync(cfgFd));
+    writeSync(cfgFd, cfgText);
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3', '--summary-file', '/dev/fd/3',
+        // The writers open resolve(path): these reach fd 3 there (CodeRabbit on #655).
+        '--output-file', '/dev/fd/missing/../3', '--audit-log', '/dev/fd/3/'], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl, SC_CONFIG_PATH: '/proc/self/fd/3' })),
+        stdio: stdioWith(cfgFd, 3),
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolvePromise({ code, signal, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw: '' });
+      });
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.match(r.stderr, /telemetry descriptor 3 \(--telemetry-fd\) is the config file/);
+    assert.match(r.stderr, /scc: --summary-file \/dev\/fd\/3 names the telemetry descriptor 3 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.match(r.stderr, /scc: --output-file \/dev\/fd\/missing\/\.\.\/3 names the telemetry descriptor 3/);
+    assert.match(r.stderr, /scc: --audit-log \/dev\/fd\/3\/ names the telemetry descriptor 3/);
+    const after = Buffer.alloc(fstatSync(cfgFd).size);
+    readSync(cfgFd, after, 0, after.length, 0);
+    assert.equal(after.toString('utf-8'), cfgText, 'the config file is untouched');
+    assert.equal(lastManifest(r.stdout).exit_reason, 'no_changes');
+  });
+
+  // Audit of #655: the CLI call site must hand the inner devcontainer run the
+  // filtered argv, not process.argv. Stub `devcontainer` and `docker` CLIs on
+  // PATH record the inner invocation.
+  linux('a --devcontainer run does not pass refused artifact paths to the inner run', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    const bin = join(ws, 'stub-bin');
+    await mkdir(bin);
+    const record = join(ws, 'inner-argv.txt');
+    await writeFile(join(bin, 'devcontainer'), `#!/bin/sh\nif [ "$1" = exec ]; then printf '%s\\n' "$@" > '${record}'; fi\nexit 0\n`, { mode: 0o755 });
+    await writeFile(join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(ws, '.devcontainer.json'), '{"image":"stub"}\n');
+    const r = await runWithFd({
+      args: ['chat', '--devcontainer', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3',
+        '--summary-file', '/tmp/kept-earlier.json', '--summary-file', '/dev/fd/3', '--audit-log=/proc/self/fd/3', '--output-file', 'run.json'],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl, PATH: `${bin}:${process.env.PATH ?? ''}` }),
+    });
+    assert.equal(r.code, 0, describeFdRun(r));
+    assert.match(r.stderr, /--summary-file \/dev\/fd\/3 names the telemetry descriptor 3/);
+    assert.match(r.stderr, /--audit-log \/proc\/self\/fd\/3 names the telemetry descriptor 3/);
+    const inner = (await readFile(record, 'utf-8')).split('\n');
+    const chatAt = inner.indexOf('chat');
+    assert.ok(chatAt > 0, `the stub recorded the inner chat invocation\n${inner.join('\n')}`);
+    const innerChat = inner.slice(chatAt).filter(Boolean);
+    assert.ok(!innerChat.some((a) => a.includes('/dev/fd/3') || a.includes('/proc/self/fd/3')), `refused paths reached the inner run\n${innerChat.join('\n')}`);
+    assert.ok(!innerChat.includes('--summary-file') && !innerChat.some((a) => a.startsWith('--audit-log')), 'every occurrence of a refused flag is dropped');
+    assert.deepEqual(innerChat.slice(innerChat.indexOf('--output-file'), innerChat.indexOf('--output-file') + 2), ['--output-file', 'run.json']);
+    assert.ok(innerChat.includes('--devcontainer') && innerChat.includes('--telemetry-fd'));
   });
 
   linux('a full FIFO is retried until the reader drains it (EAGAIN), and the line arrives whole', async () => {
