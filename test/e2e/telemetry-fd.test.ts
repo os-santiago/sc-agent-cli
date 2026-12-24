@@ -754,6 +754,36 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     assert.equal(lastManifest(r.stdout).exit_reason, 'no_changes');
   });
 
+  // Audit of #655: the CLI call site must hand the inner devcontainer run the
+  // filtered argv, not process.argv. Stub `devcontainer` and `docker` CLIs on
+  // PATH record the inner invocation.
+  linux('a --devcontainer run does not pass refused artifact paths to the inner run', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    const bin = join(ws, 'stub-bin');
+    await mkdir(bin);
+    const record = join(ws, 'inner-argv.txt');
+    await writeFile(join(bin, 'devcontainer'), `#!/bin/sh\nif [ "$1" = exec ]; then printf '%s\\n' "$@" > '${record}'; fi\nexit 0\n`, { mode: 0o755 });
+    await writeFile(join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(ws, '.devcontainer.json'), '{"image":"stub"}\n');
+    const r = await runWithFd({
+      args: ['chat', '--devcontainer', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3',
+        '--summary-file', '/tmp/kept-earlier.json', '--summary-file', '/dev/fd/3', '--audit-log=/proc/self/fd/3', '--output-file', 'run.json'],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl, PATH: `${bin}:${process.env.PATH ?? ''}` }),
+    });
+    assert.equal(r.code, 0, describeFdRun(r));
+    assert.match(r.stderr, /--summary-file \/dev\/fd\/3 names the telemetry descriptor 3/);
+    assert.match(r.stderr, /--audit-log \/proc\/self\/fd\/3 names the telemetry descriptor 3/);
+    const inner = (await readFile(record, 'utf-8')).split('\n');
+    const chatAt = inner.indexOf('chat');
+    assert.ok(chatAt > 0, `the stub recorded the inner chat invocation\n${inner.join('\n')}`);
+    const innerChat = inner.slice(chatAt).filter(Boolean);
+    assert.ok(!innerChat.some((a) => a.includes('/dev/fd/3') || a.includes('/proc/self/fd/3')), `refused paths reached the inner run\n${innerChat.join('\n')}`);
+    assert.ok(!innerChat.includes('--summary-file') && !innerChat.some((a) => a.startsWith('--audit-log')), 'every occurrence of a refused flag is dropped');
+    assert.deepEqual(innerChat.slice(innerChat.indexOf('--output-file'), innerChat.indexOf('--output-file') + 2), ['--output-file', 'run.json']);
+    assert.ok(innerChat.includes('--devcontainer') && innerChat.includes('--telemetry-fd'));
+  });
+
   linux('a full FIFO is retried until the reader drains it (EAGAIN), and the line arrives whole', async () => {
     const fifo = makeFifo();
     cleanups.push(fifo.dispose);

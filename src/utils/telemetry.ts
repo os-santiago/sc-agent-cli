@@ -20,7 +20,7 @@
 //     telemetry is skipped — the run and its exit code are unaffected.
 
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES, classifyError } from './exit-codes.js';
 import { ProviderFailoverError } from '../core/failover.js';
@@ -679,73 +679,105 @@ export function linuxCloseOnExec(fd: number, fdinfoDir = linuxFdinfoDir): boolea
   }
 }
 
+/** This process's ids under /proc: its pid and every thread id (Linux). */
+function ownProcIds(): Set<string> {
+  const ids = new Set([String(process.pid)]);
+  try {
+    for (const tid of readdirSync('/proc/self/task')) ids.add(tid);
+  } catch { /* no procfs: only the pid */ }
+  return ids;
+}
+
+/** Whether a canonical directory is this process's fd directory. */
+function isOwnFdDir(dir: string): boolean {
+  if (dir === '/dev/fd') return true; // macOS fdesc; canonical case from realpath.native
+  const m = /^\/proc\/(\d+)(?:\/task\/(\d+))?\/fd$/.exec(dir);
+  if (!m) return false;
+  const ids = ownProcIds();
+  return ids.has(m[1]!) && (m[2] === undefined || ids.has(m[2]));
+}
+
 /**
- * Whether `path` names descriptor `fd` of this process (#654): `/dev/fd/<fd>`,
- * `/proc/self/fd/<fd>`, `/proc/thread-self/fd/<fd>`, `/proc/<own pid>/fd/<fd>`
- * or a task's fd directory. Relative paths are resolved against `cwd`. A
- * directory that resolves to one of those (for example a symlink to
- * /dev/fd) counts, and so does a symlink chain whose target names one. The
- * kernel rejects leading zeros in fd names, so `/dev/fd/04` is not fd 4.
+ * Whether `path` names descriptor `fd` of this process (#654), the way the
+ * kernel would resolve it: `/dev/fd/<fd>`, `/proc/self/fd/<fd>`,
+ * `/proc/<own pid or thread id>[/task/<tid>]/fd/<fd>`, through any
+ * symlinks and `..` (resolved after each symlink, as the kernel does), and
+ * through a chain of symlinks whose target names one. Relative paths are
+ * taken from `cwd`.
  *
- * The check is lexical on purpose: once scc has closed the telemetry number,
- * `/proc/self/fd/<fd>` no longer exists (or is a different descriptor), so
- * resolving the full path would miss exactly the case it guards.
+ * Only the last component is compared lexically: once scc has closed the
+ * telemetry number, `/proc/self/fd/<fd>` no longer exists (or is a different
+ * descriptor), so resolving the full path would miss exactly the case it
+ * guards. The directory part is resolved with the native realpath, which
+ * applies `..` after each symlink and returns the canonical case on
+ * case-insensitive volumes. The kernel rejects leading zeros in fd names, so
+ * `/dev/fd/04` is not fd 4. On Windows there is no such path.
+ *
+ * The verdict holds at check time. A symlink swapped in afterwards by a
+ * same-user writer is not covered (the descriptor is not a security
+ * boundary; see the trust model in docs/non-interactive-mode.md).
  */
 export function pathNamesDescriptor(path: string, fd: number, cwd: string = process.cwd()): boolean {
-  const fdDir = new RegExp(`^/(?:dev/fd|proc/(?:self|thread-self|${process.pid})(?:/task/\\d+)?/fd)$`);
-  let current = resolve(cwd, path);
+  if (process.platform === 'win32') return false;
+  // Absolute, but NOT normalized: `..` must be applied after symlinks.
+  let raw = path.startsWith('/') ? path : `${cwd}/${path}`;
   // Bounded like the kernel's own symlink limit.
   for (let hop = 0; hop < 40; hop++) {
-    if (basename(current) === String(fd)) {
-      const dir = dirname(current);
-      if (fdDir.test(dir)) return true;
-      try {
-        if (fdDir.test(realpathSync(dir))) return true;
-      } catch { /* no such directory: not a descriptor path */ }
+    // A trailing slash demands a directory, so the open fails (ENOTDIR) and
+    // nothing reaches the descriptor.
+    if (raw.endsWith('/')) return false;
+    const slash = raw.lastIndexOf('/');
+    const last = raw.slice(slash + 1);
+    const rawDir = raw.slice(0, slash) || '/';
+    if (last === '.' || last === '..') return false; // a directory, not a descriptor entry
+    let dir: string;
+    try {
+      dir = realpathSync.native(rawDir);
+    } catch {
+      return false; // no such directory: the open fails too
     }
+    if (last === String(fd) && isOwnFdDir(dir)) return true;
+    const full = dir === '/' ? `/${last}` : `${dir}/${last}`;
     let target: string;
     try {
-      if (!lstatSync(current).isSymbolicLink()) return false;
-      target = readlinkSync(current);
+      if (!lstatSync(full).isSymbolicLink()) return false;
+      target = readlinkSync(full);
     } catch {
       return false;
     }
-    // Resolve a relative target from the directory that really holds the
-    // link: its lexical parent may be (or pass through) a directory symlink.
-    let parent = dirname(current);
-    try {
-      parent = realpathSync(parent);
-    } catch { /* keep the lexical parent */ }
-    current = resolve(parent, target);
+    // A relative target is taken from the directory that really holds the link.
+    raw = target.startsWith('/') ? target : `${dir === '/' ? '' : dir}/${target}`;
   }
   return false;
 }
 
 /**
  * Drop refused artifact options from an argv that is handed on, such as the
- * inner `chat` invocation of a devcontainer run (#654). Both `--flag value`
- * and `--flag=value` are removed when the value is a refused path. Tokens
- * other options consume as their value, and everything after `--`, are kept.
+ * inner `chat` invocation of a devcontainer run (#654). Every occurrence of
+ * a refused flag is removed, in both `--flag value` and `--flag=value`
+ * forms, so a repeated option cannot leave an earlier value behind: the
+ * outer run kept none, and neither does the inner one. Tokens other options
+ * consume as their value, and everything after `--`, are kept.
  */
 export function argvWithoutRefusedArtifacts(
   argv: readonly string[],
-  refused: ReadonlyArray<{ flag: string; path: string }>,
+  refusedFlags: readonly string[],
   valueOptions: ReadonlyMap<string, 'required' | 'optional'> = new Map(),
 ): string[] {
-  if (refused.length === 0) return argv.slice();
+  if (refusedFlags.length === 0) return argv.slice();
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+    const arg = argv[i]!;
     if (arg === '--') {
       out.push(...argv.slice(i));
       break;
     }
     const next = argv[i + 1];
-    if (refused.some((r) => r.flag === arg && r.path === next)) {
-      i++;
+    if (refusedFlags.includes(arg)) {
+      if (next !== undefined) i++;
       continue;
     }
-    if (refused.some((r) => arg === `${r.flag}=${r.path}`)) continue;
+    if (refusedFlags.some((flag) => arg.startsWith(`${flag}=`))) continue;
     out.push(arg);
     const kind = valueOptions.get(arg);
     if (next !== undefined && (kind === 'required' || (kind === 'optional' && !next.startsWith('-')))) {
@@ -977,8 +1009,6 @@ export interface TelemetrySinkOptions {
  */
 export class TelemetrySink {
   private fd: number | null;
-  /** The number the launcher passed; closed at startup on Linux (#652). */
-  private readonly requestedFd: number | null;
   private written = false;
   private readonly startedAt: number;
   private readonly now: () => number;
@@ -994,7 +1024,6 @@ export class TelemetrySink {
     this.stderr = options.stderr ?? ((line) => { try { process.stderr.write(line + '\n'); } catch { /* stderr gone */ } });
     this.label = options.source ?? '--telemetry-fd';
     this.fd = options.fd;
-    this.requestedFd = options.fd;
     if (this.fd !== null) {
       try {
         fstatSync(this.fd);
@@ -1035,14 +1064,6 @@ export class TelemetrySink {
 
   get enabled(): boolean {
     return this.fd !== null && !this.written;
-  }
-
-  /**
-   * Vet an artifact path against the number the launcher passed (#654); see
-   * vetArtifactPathForFd. This applies whether or not the sink is enabled.
-   */
-  vetArtifactPath(flag: string, path: string | undefined, cwd: string = process.cwd()): string | undefined {
-    return vetArtifactPathForFd(this.requestedFd, this.label, this.stderr, flag, path, cwd);
   }
 
   setSource(source: () => TelemetryRunData | null): void {

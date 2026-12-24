@@ -254,13 +254,17 @@ Guarantees:
   the telemetry number elsewhere on the command line: it is closed at
   startup, and the number can be reused for one of scc's own descriptors.
   An artifact path that names it (`--summary-file`, `--output-file` or
-  `--audit-log` set to `/dev/fd/<n>`, `/proc/self/fd/<n>` or a symlink to
-  one) is refused with a stderr note, such as `scc: --summary-file
+  `--audit-log` resolving, as the kernel would, to `/dev/fd/<n>` or
+  `/proc/<scc pid or thread id>/fd/<n>`, including through symlinks and
+  `..`) is refused with a stderr note, such as `scc: --summary-file
   /dev/fd/4 names the telemetry descriptor 4 (--telemetry-fd); refused,
   nothing is written there`; the run and the other artifacts are unchanged
   (#654). This holds even when telemetry refuses the descriptor (for
   example because it is the config file, which stays open), and a
-  `--devcontainer` run does not pass refused paths to the inner run. It is not a security boundary (see the trust model below).
+  `--devcontainer` run drops every occurrence of a refused option from the
+  inner run's arguments. The check runs once at startup: a symlink swapped
+  in afterwards is not covered. It is not a security boundary (see the
+  trust model below).
   - Pipes must be write-only. A descriptor that can also read, such as a
     FIFO opened with `exec 5<>fifo` (`O_RDWR`), is refused with a stderr
     note. A refused descriptor is never closed.

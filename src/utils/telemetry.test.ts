@@ -40,6 +40,7 @@ import {
   linuxCloseOnExec,
   pathNamesDescriptor,
   argvWithoutRefusedArtifacts,
+  vetArtifactPathForFd,
   vetTelemetryArtifactPath,
 } from './telemetry.js';
 import { ProviderFailoverError } from '../core/failover.js';
@@ -868,24 +869,82 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
     dir = '';
   });
 
-  test.skipIf(process.platform === 'win32')('pathNamesDescriptor: every spelling of this process\'s descriptor N', () => {
-    for (const path of ['/dev/fd/4', '/proc/self/fd/4', '/proc/thread-self/fd/4', `/proc/${process.pid}/fd/4`,
-      '/proc/self/task/1/fd/4', '/dev/./fd/4', '//dev/fd/4', '/dev/fd/../fd/4', '/dev/fd/4/']) {
-      assert.equal(pathNamesDescriptor(path, 4), true, path);
+  /** Whether the kernel, opening `path`, reaches the open file behind `fd`. */
+  function kernelReaches(path: string, fd: number): boolean {
+    let k: number;
+    try {
+      k = openSync(path, 'a');
+    } catch {
+      return false;
     }
+    try {
+      const a = fstatSync(k);
+      const b = fstatSync(fd);
+      return a.dev === b.dev && a.ino === b.ino;
+    } finally {
+      closeSync(k);
+    }
+  }
+
+  function threadIds(): string[] {
+    try { return readdirSync('/proc/self/task'); } catch { return [String(process.pid)]; }
+  }
+
+  // Audit of #655: the verdict must match what the kernel opens, including
+  // `..` after a symlink (/dev/fd is itself a symlink to /proc/self/fd) and
+  // any thread id of this process.
+  test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('pathNamesDescriptor agrees with the kernel on every spelling', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
+    const fd = openSync(join(dir, 'target.txt'), 'w');
+    opened.push(fd);
+    writeFileSync(join(dir, String(fd)), 'a regular file named like the descriptor');
+    const pid = process.pid;
+    const spellings: string[] = [`/dev/fd/${fd}`, `//dev/fd/${fd}`, `/dev/./fd/${fd}`, `/dev/fd/${fd}/`, `/dev/fd/0${fd}`, join(dir, String(fd))];
+    if (process.platform === 'linux') {
+      symlinkSync('/proc/self/fd', join(dir, 'L1'));
+      symlinkSync('/dev/fd', join(dir, 'L2'));
+      symlinkSync(`/dev/fd/../../self/fd/${fd}`, join(dir, 'dotted-link'));
+      mkdirSync(join(dir, 'sub'));
+      symlinkSync(`../L1/../fd/${fd}`, join(dir, 'sub', 'rel-link'));
+      const others = threadIds().filter((t) => t !== String(pid));
+      assert.ok(others.length > 0, 'node always runs helper threads');
+      spellings.push(
+        `/proc/self/fd/${fd}`, `/proc/thread-self/fd/${fd}`, `/proc/${pid}/fd/${fd}`, `/proc/${pid}/task/${pid}/fd/${fd}`,
+        `/dev/fd/../fd/${fd}`, `/proc/self/root/dev/fd/${fd}`, `/proc/0${pid}/fd/${fd}`,
+        // The audit's bypasses: `..` applied after the /dev/fd symlink...
+        `/dev/fd/../../self/fd/${fd}`, `/dev/fd/../task/${pid}/fd/${fd}`, `/dev/fd/../../${pid}/fd/${fd}`,
+        // ...after a user symlink...
+        `${dir}/L1/../fd/${fd}`, `${dir}/L2/../fd/${fd}`,
+        // ...inside link targets...
+        join(dir, 'dotted-link'), join(dir, 'sub', 'rel-link'),
+        // ...and any thread of this process, not only the main one.
+        ...others.flatMap((t) => [`/proc/${t}/fd/${fd}`, `/proc/self/task/${t}/fd/${fd}`, `/proc/${t}/task/${t}/fd/${fd}`]),
+      );
+    } else {
+      // macOS: the root volume is usually case-insensitive.
+      spellings.push(`/DEV/fd/${fd}`, `/dev/FD/${fd}`, `/Dev/Fd/${fd}`);
+    }
+    let reached = 0;
+    for (const path of spellings) {
+      const kernel = kernelReaches(path, fd);
+      if (kernel) reached++;
+      assert.equal(pathNamesDescriptor(path, fd), kernel, `${path}: the kernel ${kernel ? 'reaches' : 'does not reach'} descriptor ${fd}`);
+    }
+    assert.ok(reached >= 4, 'the probe really reached the descriptor');
+    assert.equal(kernelReaches(join(dir, String(fd)), fd), false, 'control: a regular file is not the descriptor');
+  });
+
+  test.skipIf(process.platform !== 'linux')('pathNamesDescriptor: relative paths, other numbers and other processes', () => {
     assert.equal(pathNamesDescriptor('fd/4', 4, '/dev'), true, 'relative to cwd');
     assert.equal(pathNamesDescriptor('../dev/fd/4', 4, '/tmp'), true, 'relative with ..');
-  });
-
-  test.skipIf(process.platform === 'win32')('pathNamesDescriptor: other numbers, other processes and plain files are not it', () => {
-    const otherPid = process.pid === 1 ? 2 : 1;
-    for (const path of ['/dev/fd/40', '/dev/fd/04', '/dev/fd/3', `/proc/${otherPid}/fd/4`, '/tmp/fd/4', '/dev/fd', 'run-manifest.json', '4']) {
-      assert.equal(pathNamesDescriptor(path, 4, '/tmp'), false, path);
-    }
     assert.equal(pathNamesDescriptor('fd/4', 4, '/tmp'), false);
+    const otherPid = process.pid === 1 ? 2 : 1;
+    for (const path of ['/dev/fd/40', '/dev/fd/04', '/dev/fd/3', `/proc/${otherPid}/fd/4`, `/proc/${otherPid}/task/${otherPid}/fd/4`, '/dev/fd', '/dev/fd/4/..', '/dev/fd/.', '/', '']) {
+      assert.equal(pathNamesDescriptor(path, 4, '/tmp'), false, JSON.stringify(path));
+    }
   });
 
-  test.skipIf(process.platform !== 'linux')('pathNamesDescriptor: through a symlinked directory or a symlink chain', () => {
+  test.skipIf(process.platform !== 'linux')('pathNamesDescriptor: through a symlinked directory or a symlink chain, and loops end', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
     symlinkSync('/dev/fd', join(dir, 'fds'));
     symlinkSync('/proc/self/fd/7', join(dir, 'direct'));
@@ -893,70 +952,51 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
     symlinkSync(join(dir, 'chained'), join(dir, 'loop-a'));
     symlinkSync(join(dir, 'loop-b'), join(dir, 'loop-b-target'));
     symlinkSync(join(dir, 'loop-b-target'), join(dir, 'loop-b'));
-    writeFileSync(join(dir, '7'), 'not a descriptor');
     assert.equal(pathNamesDescriptor(join(dir, 'fds', '7'), 7), true, 'directory symlink to /dev/fd');
-    assert.equal(pathNamesDescriptor(join(dir, 'direct'), 7), true, 'file symlink to /proc/self/fd/7');
+    assert.equal(pathNamesDescriptor(join(dir, 'direct'), 7), true, 'file symlink to /proc/self/fd/7 (closed or not)');
     assert.equal(pathNamesDescriptor(join(dir, 'loop-a'), 7), true, 'a chain of symlinks');
     assert.equal(pathNamesDescriptor(join(dir, 'direct'), 8), false);
     assert.equal(pathNamesDescriptor(join(dir, 'loop-b'), 7), false, 'a symlink loop terminates');
-    assert.equal(pathNamesDescriptor(join(dir, '7'), 7), false, 'a regular file named 7');
   });
 
-  test('vetArtifactPath refuses a path naming the telemetry number with one stderr note', () => {
-    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
-    const fd = openSync(join(dir, 'telemetry.jsonl'), 'w+');
-    opened.push(fd);
-    const notes: string[] = [];
-    const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l), privatize: false });
-    assert.equal(sink.vetArtifactPath('--summary-file', 'run-manifest.json'), 'run-manifest.json');
-    assert.equal(sink.vetArtifactPath('--audit-log', undefined), undefined);
-    assert.equal(sink.vetArtifactPath('--output-file', `/dev/fd/${fd + 1}`), `/dev/fd/${fd + 1}`);
-    assert.deepEqual(notes, []);
-    if (process.platform === 'win32') return;
-    assert.equal(sink.vetArtifactPath('--summary-file', `/dev/fd/${fd}`), undefined);
-    assert.equal(sink.vetArtifactPath('--audit-log', `/proc/self/fd/${fd}`, '/'), undefined);
-    assert.deepEqual(notes, [
-      `scc: --summary-file /dev/fd/${fd} names the telemetry descriptor ${fd} (--telemetry-fd); refused, nothing is written there`,
-      `scc: --audit-log /proc/self/fd/${fd} names the telemetry descriptor ${fd} (--telemetry-fd); refused, nothing is written there`,
-    ]);
-  });
-
-  test.skipIf(process.platform !== 'linux')('vetArtifactPath checks the number the launcher passed, not the private copy', () => {
-    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
-    const fd = openSync(join(dir, 'telemetry.jsonl'), 'w');
-    opened.push(fd);
-    const notes: string[] = [];
-    const sink = new TelemetrySink({ fd, source: TELEMETRY_FD_ENV, stderr: (l) => notes.push(l) });
-    assert.throws(() => fstatSync(fd), 'the inherited number was closed (#652)');
-    assert.equal(sink.vetArtifactPath('--output-file', `/dev/fd/${fd}`), undefined);
-    assert.match(notes.join('\n'), new RegExp(`names the telemetry descriptor ${fd} \\(${TELEMETRY_FD_ENV}\\)`));
-    assert.equal(sink.flush(0), true, 'telemetry itself is unaffected');
-    assert.equal(readFileSync(join(dir, 'telemetry.jsonl'), 'utf-8').split('\n').filter(Boolean).length, 1);
-  });
-
-  // CodeRabbit on #655: a relative link target resolves from the directory
-  // that really holds the link, not from its lexical parent.
   test.skipIf(process.platform !== 'linux')('pathNamesDescriptor: a relative link target behind a directory symlink', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
     mkdirSync(join(dir, 'actual', 'deep'), { recursive: true });
     symlinkSync(join(dir, 'actual', 'deep'), join(dir, 'alias'));
     symlinkSync('../fds/7', join(dir, 'actual', 'deep', 'artifact'));
-    // Case 1: the lexical sibling `fds` is the fd directory, the real one is a
-    // plain directory holding a regular file `7`: not a descriptor.
+    // The lexical sibling `fds` is the fd directory, the real one is a plain
+    // directory holding a regular file `7`: not a descriptor.
     symlinkSync('/dev/fd', join(dir, 'fds'));
     mkdirSync(join(dir, 'actual', 'fds'));
     writeFileSync(join(dir, 'actual', 'fds', '7'), 'plain');
     assert.equal(pathNamesDescriptor(join(dir, 'alias', 'artifact'), 7), false);
-    // Case 2: the real sibling is the fd directory, the lexical one is absent.
+    // The real sibling is the fd directory, the lexical one is absent.
     rmSync(join(dir, 'fds'));
     rmSync(join(dir, 'actual', 'fds'), { recursive: true });
     symlinkSync('/dev/fd', join(dir, 'actual', 'fds'));
     assert.equal(pathNamesDescriptor(join(dir, 'alias', 'artifact'), 7), true);
   });
 
+  test('vetArtifactPathForFd refuses a path naming the number with one stderr note', () => {
+    const notes: string[] = [];
+    const stderr = (l: string) => notes.push(l);
+    assert.equal(vetArtifactPathForFd(20, '--telemetry-fd', stderr, '--summary-file', 'run-manifest.json'), 'run-manifest.json');
+    assert.equal(vetArtifactPathForFd(20, '--telemetry-fd', stderr, '--audit-log', undefined), undefined);
+    assert.equal(vetArtifactPathForFd(20, '--telemetry-fd', stderr, '--output-file', '/dev/fd/21'), '/dev/fd/21');
+    assert.equal(vetArtifactPathForFd(null, '--telemetry-fd', stderr, '--summary-file', '/dev/fd/20'), '/dev/fd/20', 'nothing requested');
+    assert.deepEqual(notes, []);
+    if (process.platform !== 'linux') return;
+    assert.equal(vetArtifactPathForFd(20, '--telemetry-fd', stderr, '--summary-file', '/dev/fd/20'), undefined);
+    assert.equal(vetArtifactPathForFd(20, TELEMETRY_FD_ENV, stderr, '--audit-log', 'self/fd/20', '/proc'), undefined);
+    assert.deepEqual(notes, [
+      'scc: --summary-file /dev/fd/20 names the telemetry descriptor 20 (--telemetry-fd); refused, nothing is written there',
+      `scc: --audit-log self/fd/20 names the telemetry descriptor 20 (${TELEMETRY_FD_ENV}); refused, nothing is written there`,
+    ]);
+  });
+
   // CodeRabbit on #655: the veto applies to the requested number even when
   // the sink refused it, for example because it is the config file.
-  test.skipIf(process.platform === 'win32')('vetTelemetryArtifactPath: a refused descriptor (the config file) is still protected', () => {
+  test.skipIf(process.platform !== 'linux')('vetTelemetryArtifactPath: a refused descriptor (the config file) is still protected', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
     const cfg = join(dir, 'config.json');
     writeFileSync(cfg, '{}');
@@ -977,29 +1017,22 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
     assert.equal(vetTelemetryArtifactPath('--summary-file', `/dev/fd/${fd}`), `/dev/fd/${fd}`, 'nothing requested, nothing refused');
   });
 
-  test('argvWithoutRefusedArtifacts: drops both spellings, keeps values and the -- tail', () => {
-    const refused = [{ flag: '--summary-file', path: '/dev/fd/4' }, { flag: '--audit-log', path: '/proc/self/fd/4' }];
+  test('argvWithoutRefusedArtifacts: drops every occurrence in both spellings, keeps values and the -- tail', () => {
+    const refused = ['--summary-file', '--audit-log'];
     const values = new Map<string, 'required' | 'optional'>([['--prompt-file', 'required'], ['--summary-file', 'required'], ['--output-file', 'required']]);
     assert.deepEqual(
       argvWithoutRefusedArtifacts(
-        ['chat', '--devcontainer', '--telemetry-fd', '4', '--summary-file', '/dev/fd/4', '--audit-log=/proc/self/fd/4', '--output-file', 'run.json', '-q'],
+        ['chat', '--devcontainer', '--telemetry-fd', '4', '--summary-file', '/tmp/ok', '--summary-file', '/dev/fd/4', '--audit-log=/proc/self/fd/4', '--output-file', 'run.json', '-q'],
         refused, values),
       ['chat', '--devcontainer', '--telemetry-fd', '4', '--output-file', 'run.json', '-q'],
+      'a repeated refused option leaves no earlier value behind',
     );
     // A token another option consumes is its value, not a refused option.
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--prompt-file', '--summary-file', '/dev/fd/4'], refused, values),
       ['chat', '--prompt-file', '--summary-file', '/dev/fd/4']);
-    // An unrefused path for the same flag is kept.
-    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--summary-file', 'm.json'], refused, values), ['chat', '--summary-file', 'm.json']);
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--output-file', 'm.json'], refused, values), ['chat', '--output-file', 'm.json']);
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--', '--summary-file', '/dev/fd/4'], refused, values),
       ['chat', '--', '--summary-file', '/dev/fd/4']);
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--summary-file', '/dev/fd/4'], [], values), ['chat', '--summary-file', '/dev/fd/4']);
-  });
-
-  test('a disabled sink refuses nothing', () => {
-    const notes: string[] = [];
-    const sink = new TelemetrySink({ fd: null, stderr: (l) => notes.push(l) });
-    assert.equal(sink.vetArtifactPath('--summary-file', '/dev/fd/4'), '/dev/fd/4');
-    assert.deepEqual(notes, []);
   });
 });

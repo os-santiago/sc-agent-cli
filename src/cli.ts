@@ -67,12 +67,12 @@ program
       // Linux the number is closed at startup and can be reused for one of
       // scc's own descriptors; a refused descriptor (such as the config file)
       // stays open and would be overwritten.
-      const refusedArtifacts: Array<{ flag: string; path: string }> = [];
+      const refusedArtifacts: string[] = [];
       for (const [flag, key] of [['--summary-file', 'summaryFile'], ['--output-file', 'outputFile'], ['--audit-log', 'auditLog']] as const) {
         const path: unknown = options[key];
         if (typeof path !== 'string') continue;
         options[key] = vetTelemetryArtifactPath(flag, path);
-        if (options[key] === undefined) refusedArtifacts.push({ flag, path });
+        if (options[key] === undefined) refusedArtifacts.push(flag);
       }
 
       // --devcontainer (#421): execute the agent loop inside the repo
