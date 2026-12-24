@@ -24,10 +24,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
 
@@ -45,7 +45,7 @@ jobs:
 
       - name: Upload audit results
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-audit-report
           path: npm-audit.json
@@ -60,19 +60,19 @@ jobs:
       contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           languages: javascript-typescript
           queries: security-extended,security-and-quality
 
       - name: Autobuild
-        uses: github/codeql-action/autobuild@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        uses: github/codeql-action/autobuild@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           category: "/language:javascript-typescript"
 
@@ -82,7 +82,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # needed for the base diff on pull_request
 
@@ -96,19 +96,112 @@ jobs:
           # `token-tracker`, `track()` socket bookkeeping) on every PR.
           # push/schedule still scan the full tree.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            SCAN_INPUT=$(git diff -U0 origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.js' | grep '^+' | grep -v '^+++' | grep -vE '^\+\s*(//|\*|/\*)' || true)
+            # Fail closed: a missing or unreadable base must never turn into an
+            # empty scan that passes.
+            BASE="origin/${{ github.base_ref }}"
+            if ! git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null; then
+              echo "::error::base ref ${BASE} not found; cannot compute the PR diff"
+              exit 1
+            fi
+            # The diff must not depend on anything the PR controls: --text,
+            # --no-textconv and --no-ext-diff ignore .gitattributes `binary`,
+            # `-diff` and diff drivers, which would otherwise hide the PR's
+            # own changes behind "Binary files differ". The config that
+            # shapes hunk bodies is pinned so the parser below sees the
+            # format it expects.
+            if ! PR_DIFF=$(git -c diff.suppressBlankEmpty=false -c color.diff=false diff --text --no-textconv --no-ext-diff --no-color -U3 "${BASE}...HEAD" -- '*.ts' '*.js'); then
+              echo "::error::git diff against ${BASE} failed"
+              exit 1
+            fi
+            # One state machine reads the diff. File headers are skipped by
+            # state, not by prefix, so an added line such as `++i` or
+            # `/**/ call()` is kept. Hunk bodies are walked by the line counts
+            # in their @@ header. Only whole comment lines are dropped. An empty
+            # body line counts as context. Any other unexpected line inside a
+            # body, or counts left over at the end, means the parser lost its
+            # place, and the job fails instead of skipping lines.
+            #   added  -> SCAN_INPUT: the added lines, each prefixed with '+'.
+            #   window -> WINDOW_INPUT: the new file around each change (added
+            #             and context lines, removed lines dropped), so that an
+            #             added `telemetry` field next to an existing fetch is
+            #             egress too. -U3 matches the 3-line window, and each
+            #             hunk starts with 3 separator lines so that windows
+            #             never join lines from different hunks or files.
+            DIFF_AWK='
+              function whole_comment(s,   t, rest) {
+                t = s; sub(/^[ \t]+/, "", t)
+                if (t ~ /^\/\//) return 1
+                if (t ~ /^\/\*/ || t ~ /^\*/) {
+                  if (index(t, "*/") == 0) return 1
+                  rest = substr(t, index(t, "*/") + 2)
+                  return rest ~ /^[ \t]*$/
+                }
+                return 0
+              }
+              function emit(kind, text) {
+                if (whole_comment(text)) return
+                if (mode == "added" && kind == "+") print "+" text
+                else if (mode == "window") print text
+              }
+              old > 0 || new > 0 {
+                c = substr($0, 1, 1); text = substr($0, 2)
+                if ($0 == "") { old--; new--; emit(" ", "") }
+                else if (c == "+") { new--; emit("+", text) }
+                else if (c == " ") { old--; new--; emit(" ", text) }
+                else if (c == "-") { old-- }
+                else if (c != "\\") { desync = 1; exit 2 }
+                if (old < 0 || new < 0) { desync = 1; exit 2 }
+                next
+              }
+              /^@@ / {
+                o = $2; n = $3; sub(/^-/, "", o); sub(/^\+/, "", n)
+                old = (split(o, a, ",") > 1) ? a[2] + 0 : 1
+                new = (split(n, b, ",") > 1) ? b[2] + 0 : 1
+                if (mode == "window") { print "@@"; print "@@"; print "@@" }
+              }
+              END { if (desync || old != 0 || new != 0) exit 2 }
+            '
+            if ! SCAN_INPUT=$(printf '%s\n' "${PR_DIFF}" | awk -v mode=added "${DIFF_AWK}") \
+              || ! WINDOW_INPUT=$(printf '%s\n' "${PR_DIFF}" | awk -v mode=window "${DIFF_AWK}"); then
+              echo "::error::could not parse the diff against ${BASE} (hunk line counts out of step)"
+              exit 1
+            fi
             SCOPE_DESC="added lines"
           else
             SCAN_INPUT=$(cat $(find src/ -name '*.ts' -o -name '*.js') 2>/dev/null || true)
+            WINDOW_INPUT="${SCAN_INPUT}"
             SCOPE_DESC="full tree"
           fi
           echo "Scan scope: ${SCOPE_DESC}"
           scan_grep() { echo "${SCAN_INPUT}" | grep -n -E "$1"; }
 
-          # Check for tracking/telemetry code. Concrete telemetry/beacon
-          # indicators only — bare `track` matched `token-tracker`,
-          # `untracked` and `track()` socket bookkeeping.
-          if scan_grep "(analytics|telemetry|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry)"; then
+          # Check for tracking/telemetry that sends data off the machine
+          # (SECURITY.md "Tracking & Telemetry"). Concrete indicators only —
+          # bare `track` matched `token-tracker`, `untracked` and `track()`
+          # socket bookkeeping. A line is flagged when:
+          #   1. TRACKING_RE matches it: analytics/tracking SDKs and beacons
+          #      or any @opentelemetry/ package (always egress), a telemetry
+          #      endpoint/collector/host/URL/DSN/server/addr/port setting, or
+          #      a URL whose address names telemetry; or
+          #   2. it contains the word telemetry (TELEMETRY_WORD_RE) within 3
+          #      lines of a network egress call (EGRESS_RE: fetch, axios,
+          #      net./dgram, http(s).request/get/post, network modules imported
+          #      or required with or without node:, got/ky/superagent/needle/
+          #      request clients, curl/wget/ncat/socat, dns., /dev/tcp,
+          #      XMLHttpRequest, WebSocket, undici, socket connect, host:port
+          #      literals). The window also catches calls split across lines,
+          #      and on PRs it includes the unchanged lines around each change
+          #      (WINDOW_INPUT). Bare URL literals are not calls (test/config
+          #      base URLs), so they are not in EGRESS_RE.
+          # A content-free local run summary written to a descriptor the
+          # launcher provides (`--telemetry-fd`, #643) has no egress and is
+          # allowed. Positive/negative fixtures: test/fixtures/security-scan/,
+          # run through grep -E by src/security-scan-workflow.test.ts.
+          TRACKING_RE='(analytics|phone.?home|sendBeacon|tracking.?pixel|mixpanel|amplitude|posthog|matomo|gtag|google.?analytics|hotjar|fullstory|sentry|@opentelemetry/|[Oo][Tt][Ll][Pp][A-Za-z]*Exporter)|([Tt]elemetry|TELEMETRY)_?([Ee]ndpoint|ENDPOINT|[Cc]ollector|COLLECTOR|[Ii]ngest|INGEST|[Hh]ost|HOST|[Uu]rl|URL|[Dd]sn|DSN|[Ss]erver|SERVER|[Aa]ddr|ADDR|[Pp]ort|PORT)|https?://[A-Za-z0-9.:/_-]*([Tt]elemetry|TELEMETRY)'
+          TELEMETRY_WORD_RE='([Tt]elemetry|TELEMETRY)'
+          EGRESS_RE='(\bfetch\b|\baxios\b|\bnet\.|\bdgram\b|\bhttps?\.(request|get|post)\b|node:(https?|http2|net|dgram|tls|dns)|(\bfrom|\brequire\(|\bimport\()\s*.(https?|http2|net|dgram|tls|dns|got|ky|superagent|needle|request|node-fetch|ws)[^A-Za-z0-9_/-]|\b(got|ky|superagent|needle)\b(\.[A-Za-z]+)?\s*\(|\brequest\(|\b(curl|wget|ncat|socat)\b|\bdns\.|/dev/(tcp|udp)/|XMLHttpRequest|WebSocket|undici|\.connect\(|[A-Za-z][A-Za-z0-9.-]*:[0-9]{2,5}\b)'
+          telemetry_near_egress() { echo "${WINDOW_INPUT}" | grep -E -C3 "$EGRESS_RE" | grep -n -E "$TELEMETRY_WORD_RE"; }
+          if scan_grep "$TRACKING_RE" || telemetry_near_egress; then
             echo "⚠️  WARNING: Potential tracking code detected"
             exit 1
           fi
@@ -156,7 +249,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # Full history for comprehensive scan
 
@@ -168,7 +261,7 @@ jobs:
       # commit on push and scheduled runs, failing with "BASE and HEAD commits
       # are the same" (#535).
       - name: TruffleHog Secret Scan
-        uses: trufflesecurity/trufflehog@4dd8831c5f12599465d4d45c3c447b4018a34c85  # v3.97.9
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71  # v3.100.1
         with:
           path: ./
           extra_args: --debug --only-verified
@@ -179,10 +272,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
 
@@ -232,10 +325,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
 
@@ -259,7 +352,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run ESLint security rules
         run: |

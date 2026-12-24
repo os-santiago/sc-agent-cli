@@ -362,6 +362,10 @@ Oldest files are automatically deleted to bring usage down to 90% of the limit.
 
 Stops the run gracefully after N tool executions. Equivalent of `--max-steps <n>`; the flag wins when both are set. Must be a positive integer — anything else is a usage error.
 
+A read-only reviewer may use one remaining model iteration for a tools-disabled
+final verdict at the exact tool limit; all other budgets still apply. See
+[reviewer completion and exit codes](exit-codes.md#reviewer-completion-at-the-tool-limit).
+
 **Default:** unset (no step cap)
 
 ```bash
@@ -397,6 +401,36 @@ SC_MAX_TOTAL_TOKENS=200000 scc chat -yq "refactor the provider layer"
 ```
 
 On exhaustion the run emits `SC_BUDGET_EXCEEDED tokens` and exits with code **22**.
+
+---
+
+### SC_TELEMETRY_FD
+
+Descriptor number on which a launcher wants the content-free **run summary v2** (#640). Equivalent of `--telemetry-fd <n>`; the flag wins when both are set. On every exit path scc writes exactly one JSON line to that descriptor, validated by [`schemas/run-telemetry.v2.schema.json`](../schemas/run-telemetry.v2.schema.json): exit kind and budget kind, no-change cause, per-tool ok/error/refused counts, refused writes, per-step prompt/completion tokens and request bytes, model-wait vs total time, files written and a rewrites-per-file histogram, and the engine version/revision. It never carries paths, arguments, file contents, prompts, model text, environment values or secrets, and the line is at most 32 KiB.
+
+The descriptor belongs to the launcher and must really be inherited from it. Each of these is reported once on stderr and telemetry is skipped; the run and its exit code are unaffected:
+
+- a value that is not a number;
+- a value naming a standard stream (`0`–`2`);
+- a descriptor that is not open;
+- a descriptor that is the config file (`SC_CONFIG_PATH` names `/proc/self/fd/<n>` or `/dev/fd/<n>`, or the same file). Never pass the same descriptor for both;
+- on Linux, a runtime-internal descriptor that a number the launcher did not pass can name: an anonymous inode (epoll, eventfd), the read end of a pipe, or a pipe whose read end scc itself holds. Another write end of the launcher's pipe (for example `--telemetry-fd 3 3>&1`) is fine.
+
+On other platforms scc cannot tell an inherited pipe from a runtime-internal one, so pass only a number you opened.
+
+On Linux scc opens, at startup, a private non-blocking, close-on-exec copy of an inherited pipe or file, closes the inherited number, and writes through the copy, so tool and MCP children inherit neither (#652). Node cannot set `FD_CLOEXEC` on the inherited number itself, and libuv marks only descriptors 0–15 (plus any contiguous run after them) close-on-exec at startup, so closing it is what keeps a higher number such as `40` out of children. Because the number is closed, do not also name it elsewhere (for example `--summary-file /dev/fd/<n>`). Pipes must be write-only: a FIFO opened read-write (`exec 5<>fifo`) is refused with a stderr note, and a refused descriptor is never closed. If the launcher leaks the read end of the pipe into scc (a C `pipe()` without `O_CLOEXEC` before fork), telemetry is skipped with a stderr note. A pipe copy cannot block exit. A read-only descriptor is never made writable. A pipe that cannot be reopened non-blocking is skipped with a stderr note. Sockets (for example a Node launcher's `stdio: 'pipe'`, which is a socketpair), character devices and descriptors on other platforms keep their own number and flags, so the write can block until the launcher reads: read concurrently, as the consumer contract requires. On Linux, when such a descriptor is still inheritable (a number above 15 after a gap), scc notes it on stderr; pass a pipe or file, or a number below 16.
+
+**This is not a security boundary:** code running as the same uid in the sandbox can still read, replace, append to or hold the descriptor through `/proc`. The line is an unauthenticated self-report for evaluation only. Consumers must follow the [consumer contract](non-interactive-mode.md#consumer-contract) and never use it for gating. With `--devcontainer`, the host process writes no summary when the run is delegated into the container.
+
+**Default:** unset (no telemetry)
+
+```bash
+# The launcher keeps the read end; scc writes one line on fd 5 at exit.
+# (Keep it apart from any descriptor used for the config.)
+SC_TELEMETRY_FD=5 scc chat -yq --prompt-file task.md 5>telemetry.jsonl
+```
+
+See [non-interactive mode — Run summary v2](non-interactive-mode.md#run-summary-v2-telemetry-fd).
 
 ---
 

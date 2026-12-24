@@ -3,12 +3,14 @@
 // stay parseable for release automation. GitHub surfaces a broken workflow
 // only as a silently-missing check — these assertions fail CI instead:
 //
-//   * the workflow exists and triggers on `pull_request_target` with the
-//     `edited` type (a title rename must re-run the check)
+//   * the workflow exists and triggers on `pull_request` with the `edited`
+//     type (a title rename must re-run the check). Not pull_request_target:
+//     GitHub's default event policy blocks it in public repositories, which
+//     left the required check in startup_failure
 //   * it uses amannn/action-semantic-pull-request pinned to a full-length
 //     commit SHA (tags are re-pointable; a SHA is the supply-chain contract)
-//   * it never checks out the PR — `pull_request_target` runs with base-repo
-//     trust, so building PR code here would be a privilege-escalation hole
+//   * it never checks out the PR — the title comes from the event payload, and
+//     a checkout would only widen what a PR can influence
 //   * the configured `types:` list covers the Conventional Commits set plus
 //     `security` (repo convention, e.g. the #469–#478 security fixes)
 //   * permissions stay minimal (`pull-requests: read`) and the token is wired
@@ -45,20 +47,20 @@ function readWorkflow(): string {
   return readFileSync(WORKFLOW_PATH, 'utf-8');
 }
 
-test('pr-title workflow: triggers on pull_request_target with opened/edited/reopened', () => {
+test('pr-title workflow: triggers on pull_request with opened/edited/reopened', () => {
   const yaml = readWorkflow();
   assert.ok(!yaml.includes('\t'), 'workflow contains a tab — YAML forbids tab indentation');
   assert.match(yaml, /^on:\s*$/m, 'workflow missing top-level "on:"');
   assert.match(
     yaml,
-    /^\s+pull_request_target:\s*$/m,
-    'must trigger on pull_request_target so fork PRs are covered and the check config comes from the base branch'
+    /^\s+pull_request:\s*$/m,
+    'must trigger on pull_request — pull_request_target is blocked by GitHub\'s default policy on public repos (startup_failure)'
   );
   for (const type of ['opened', 'edited', 'reopened']) {
     assert.match(
       yaml,
       new RegExp(`types:\\s*\\[[^\\]]*\\b${type}\\b`),
-      `pull_request_target types must include "${type}" — without "edited" a title rename never revalidates`
+      `pull_request types must include "${type}" — without "edited" a title rename never revalidates`
     );
   }
 });
@@ -74,11 +76,12 @@ test('pr-title workflow: action is pinned to a full-length commit SHA', () => {
   );
 });
 
-test('pr-title workflow: never checks out code under pull_request_target', () => {
+test('pr-title workflow: never uses pull_request_target and never checks out code', () => {
+  assert.doesNotMatch(readWorkflow(), /^\s+pull_request_target:/m, 'pull_request_target is blocked by the default event policy on public repos');
   const yaml = readWorkflow();
   assert.ok(
     !/uses:\s*actions\/checkout/.test(yaml),
-    'checkout under pull_request_target would run the merge-result tree with base-repo trust — the check only needs the event payload title'
+    'the check only needs the event payload title — a checkout widens what a PR can influence'
   );
 });
 

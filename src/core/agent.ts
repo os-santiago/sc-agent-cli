@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import chalk from 'chalk';
 import type { Message, StreamDelta, AgentCallbacks, ToolCall } from './types.js';
 import { OpenAICompatibleProvider } from './provider.js';
 import { resolveFailoverChain } from './failover.js';
 import type { CandidateAttempt } from './failover.js';
-import { PhaseTracker, READ_ONLY_PHASE_DENIED_TOOLS } from './roles.js';
+import { PhaseTracker, READ_ONLY_PHASE_DENIED_TOOLS, countReviewerVerdictMarkers } from './roles.js';
 import type { AgentRole, PhaseRecord, RoleResolution } from './roles.js';
 import { ALL_TOOLS } from '../tools/registry.js';
 import type { ToolContext } from '../tools/tool.js';
@@ -55,6 +56,7 @@ import {
   buildLivelockError,
   analyzeProseResponse,
   shouldSelfHeal,
+  workSettledSinceLastMutation,
   buildSelfHealReprompt,
   MAX_SELF_HEAL,
   resolveZeroMutationRepromptBudget,
@@ -64,6 +66,7 @@ import {
 } from './agent/guards.js';
 import { maybeAutoSaveCheckpoint } from './agent/checkpointing.js';
 import { classifyRunOutcome, summarizeRunOutcome } from './agent/run-outcome.js';
+import { RunTelemetry } from '../utils/telemetry.js';
 
 // Back-compat surface: these used to live in this file and are imported
 // elsewhere (tests, embedders) — re-export so `import from './agent.js'`
@@ -102,11 +105,16 @@ export class Agent {
   private audit?: AuditLogger;
   private auditRun: RunAudit;
   private _budgetExceeded: 'steps' | 'seconds' | 'tokens' | null = null;
+  /** The last non-empty assistant message: its redacted text and the SHA-256 of its raw text. */
+  private _finalMessage: { redacted: string; sha256: string } | null = null;
   private sandbox?: SandboxRuntime;
   private _contextBudgetReport: ContextBudgetReport | null = null;
+  /** #640 content-free run telemetry (counts and durations only). */
+  public readonly telemetry: RunTelemetry;
 
   constructor(private options: AgentOptions) {
     this.callbacks = options.callbacks;
+    this.telemetry = options.telemetry ?? new RunTelemetry();
     this.events = new AgentEvents(this.callbacks, options.quiet);
     // #472: register the run's credentials for exact-match masking before
     // any tool output or persistence write can carry them.
@@ -191,6 +199,22 @@ export class Agent {
     ));
   }
 
+  /**
+   * SHA-256 hex of the last non-empty assistant message as the provider
+   * returned it, before secret redaction. History and the run manifest hold
+   * the redacted text; a digest leaks nothing, and it lets a caller bind the
+   * manifest to independently observed provider output.
+   */
+  getFinalMessageDigest(): { redacted: string; sha256: string } | null {
+    return this._finalMessage;
+  }
+
+  private noteAssistantText(text: unknown): void {
+    if (typeof text === 'string' && text.trim().length > 0) {
+      this._finalMessage = { redacted: redactSecrets(text), sha256: createHash('sha256').update(text, 'utf8').digest('hex') };
+    }
+  }
+
   /** Append-only phase segments for the run manifest (#424). */
   getPhases(): PhaseRecord[] {
     return this.phaseTracker.getPhases();
@@ -272,14 +296,18 @@ export class Agent {
   }
 
   async run(userMessage: string, history: Message[] = [], signal?: AbortSignal, phase?: AgentRunPhaseOptions): Promise<Message[]> {
+    // The digest describes this run's final message only; never a stale one.
+    this._finalMessage = null;
     // #424: a phase-scoped run re-roots the provider at the role's candidate
     // and opens a manifest segment; the finally guarantees the run's default
     // chain is restored even when the phase throws.
     const roleRes = phase?.routing ?? null;
     if (roleRes) this.beginPhase(roleRes);
+    this.telemetry.noteRunStart();
     try {
       return await this.runLoop(userMessage, history, signal, phase);
     } finally {
+      this.telemetry.noteRunEnd();
       if (roleRes) this.endPhase();
     }
   }
@@ -290,6 +318,7 @@ export class Agent {
     let messages: Message[] = redactDeep(history);
     const readOnlyPhase = phase?.readOnly ?? false;
     const suppressGuards = phase?.suppressCompletionGuards ?? false;
+    const boundedReviewer = readOnlyPhase && phase?.routing?.role === 'reviewer';
 
     verbose(`Prompt received: ${userMessage.length} chars, ~${estimateMessageTokens({ role: 'user', content: userMessage })} tokens (estimated)`);
     verbose(`Auto-approve: ${!!this.options.autoApprove}, Quiet: ${!!this.options.quiet}`);
@@ -329,6 +358,7 @@ export class Agent {
     const MAX_ITERATIONS = parseInt(process.env.SC_MAX_ITERATIONS || '100', 10);
     const runStartTime = Date.now();
     let budgetExceeded: 'steps' | 'seconds' | 'tokens' | null = null;
+    let reviewerFinalRequested = false;
     let iterations = 0;
     let selfHealCount = 0;
     let emptyResponseCount = 0;
@@ -372,14 +402,20 @@ export class Agent {
         break;
       }
 
-      // Execution budgets (#408): graceful stop before the next LLM call —
-      // a budget hit ends the run cleanly instead of an external SIGKILL.
+      // A reviewer may spend one remaining model turn on a verdict after
+      // using its exact tool allowance. Time/tokens always take precedence.
+      let reviewerFinal = false;
       if (this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000) {
         budgetExceeded = 'seconds';
-      } else if (this.options.maxSteps && this._toolRunCount >= this.options.maxSteps) {
-        budgetExceeded = 'steps';
       } else if (this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens) {
         budgetExceeded = 'tokens';
+      } else if (this.options.maxSteps && this._toolRunCount >= this.options.maxSteps) {
+        if (boundedReviewer && toolsUsed.length > 0 && !reviewerFinalRequested && this._toolRunCount === this.options.maxSteps) {
+          reviewerFinal = reviewerFinalRequested = true;
+          messages.push({role: 'user', content: 'Your read-tool budget is exhausted. No tools remain. Give one final review based only on the observations already obtained. End with exactly one standalone VERDICT: approve or VERDICT: request_changes line. If the evidence is insufficient, request_changes. Do not request additional tools.'});
+        } else {
+          budgetExceeded = 'steps';
+        }
       }
       if (budgetExceeded) {
         this._budgetExceeded = budgetExceeded;
@@ -424,6 +460,7 @@ export class Agent {
       }
       this.auditRun.llmRequest(iterations, this._phaseModel ?? this.options.config.model.model, messages.length, reqEstTokens);
       const llmStartTime = Date.now();
+      this.telemetry.noteModelCallStart({ promptTokens: reqEstTokens, startedAt: llmStartTime });
 
       // Show thinking indicator on first iteration
       if (iterations === 1 && !this.options.quiet) {
@@ -439,9 +476,10 @@ export class Agent {
             // #424 read-only phases (planner/reviewer) never see mutating
             // tools in the schema — defense in depth alongside the dispatch
             // gate in executeToolCall.
-            tools: ALL_TOOLS
+            tools: reviewerFinal ? [] : ALL_TOOLS
               .filter((t) => !readOnlyPhase || !READ_ONLY_PHASE_DENIED_TOOLS.has(t.definition.function.name))
               .map((t) => t.definition),
+            ...(reviewerFinal ? {tool_choice: 'none' as const} : {}),
             // Respect the configured transport mode. Some OpenAI-compatible
             // providers return empty streamed tool deltas while non-streaming
             // responses contain valid tool calls.
@@ -453,6 +491,12 @@ export class Agent {
         this.provider.setLastCallWasError(false);
       } catch (err) {
         this.provider.setLastCallWasError(true);
+        this.telemetry.noteModelCall({
+          promptTokens: reqEstTokens,
+          requestBytes: this.provider.lastRequestBytes,
+          modelWaitMs: Date.now() - llmStartTime,
+          failed: true,
+        });
         this.auditRun.llmResponseError(iterations, this._phaseModel ?? this.options.config.model.model, Date.now() - llmStartTime, err);
         throw err;
       }
@@ -489,6 +533,19 @@ export class Agent {
           this.tokenTracker.addCached(cached);
         }
       }
+      {
+        const promptTok = response.usage?.prompt_tokens;
+        const cachedTok = response.usage?.prompt_tokens_details?.cached_tokens;
+        this.telemetry.noteModelCall({
+          promptTokens: typeof promptTok === 'number' ? promptTok : reqEstTokens,
+          completionTokens: resEstTokens,
+          cachedTokens: typeof cachedTok === 'number' ? cachedTok : 0,
+          usageReported: typeof promptTok === 'number' && typeof response.usage?.completion_tokens === 'number',
+          requestBytes: this.provider.lastRequestBytes,
+          modelWaitMs: Date.now() - llmStartTime,
+          toolCalls: response.tool_calls?.length ?? 0,
+        });
+      }
       this.phaseTracker.noteServed(this.provider.providerUsed);
       this.auditRun.llmResponseOk(
         iterations, this._phaseModel ?? this.options.config.model.model,
@@ -496,6 +553,31 @@ export class Agent {
         response.content?.length ?? 0, response.tool_calls?.length ?? 0,
         resEstTokens,
       );
+
+      // Never dispatch, recover embedded calls, reprompt, or reuse an earlier
+      // verdict on this final turn. The provider's tool schema is not a gate.
+      if (reviewerFinal) {
+        const { hasEmbeddedActionMarkup } = await import('../utils/embedded-tool-calls.js');
+        const text = response.content;
+        if (this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000) {
+          budgetExceeded = 'seconds';
+        } else if (this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens) {
+          budgetExceeded = 'tokens';
+        } else if (signal?.aborted || response.tool_calls?.length || typeof text !== 'string'
+          || hasEmbeddedActionMarkup(text) || /[\0\r]/.test(text) || /```|~~~/.test(text)
+          || countReviewerVerdictMarkers(text) !== 1
+          || !/^VERDICT: (approve|request_changes)$/.test(text.trim().split('\n').at(-1) ?? '')) {
+          budgetExceeded = 'steps';
+        }
+        if (budgetExceeded) {
+          this._budgetExceeded = budgetExceeded;
+        } else {
+          this.noteAssistantText(text);
+          messages.push({role: 'assistant', content: redactSecrets(text!)});
+          continueLoop = false;
+        }
+        break;
+      }
 
       // Save checkpoint every 5 iterations for long-running sessions
       this._lastCheckpointIteration = await maybeAutoSaveCheckpoint({
@@ -510,6 +592,7 @@ export class Agent {
       // Add assistant response to history (#472: masked copy — the model can
       // echo secrets it saw in tool output into content or write_file args).
       // `response` itself stays raw: tool_calls execute verbatim below.
+      this.noteAssistantText(response.content);
       const assistantMessage: Message = {
         role: 'assistant',
         content: typeof response.content === 'string' ? redactSecrets(response.content) : response.content,
@@ -570,6 +653,7 @@ export class Agent {
           const recovered = recoverEmbeddedToolCalls(response.content);
           if (recovered.length > 0) {
             response.tool_calls = recovered;
+            this.telemetry.noteStepToolCalls(recovered.length);
             assistantMessage.tool_calls = recovered.map(historyToolCall);
             if (!this.options.quiet) {
               this.log(chalk.yellow(`\n  │ ♻️  Recovered ${recovered.length} tool call(s) from markup in content`));
@@ -597,6 +681,17 @@ export class Agent {
 
       // Handle tool calls if any - PARALLEL EXECUTION
       if (response.tool_calls && response.tool_calls.length > 0) {
+        // Refuse an oversized reviewer batch as a whole before any dispatch.
+        if (boundedReviewer && this.options.maxSteps
+          && response.tool_calls.length > this.options.maxSteps - this._toolRunCount) {
+          // Time and tokens take precedence here too: the model call that
+          // produced this batch may itself have exhausted them.
+          budgetExceeded = this._budgetExceeded =
+            this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000 ? 'seconds'
+            : this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens ? 'tokens'
+            : 'steps';
+          break;
+        }
         consecutiveNoToolResponses = 0;
         this.log(chalk.gray(`\n${boxHeader('Tools', 2)}`));
 
@@ -630,6 +725,7 @@ export class Agent {
             this._toolRunCount++;
             this._toolCallCounts.set(toolName, (this._toolCallCounts.get(toolName) || 0) + 1);
           },
+          onToolOutcome: (record) => this.telemetry.noteToolOutcome(record),
         };
         const toolResults = await executeToolCalls(execDeps, response.tool_calls);
 
@@ -692,7 +788,10 @@ export class Agent {
         }
 
         const signals = analyzeProseResponse(content, { autoApprove: this.options.autoApprove, hasToolRun });
-        const doSelfHeal = shouldSelfHeal(signals, { suppressGuards, hasToolRun, selfHealCount });
+        // The successful mutating call is the evidence; a porcelain status
+        // comparison would miss a re-edit of an already modified file.
+        const completedWork = unattendedRun && !suppressGuards && workSettledSinceLastMutation(toolsUsed);
+        const doSelfHeal = shouldSelfHeal(signals, { suppressGuards, hasToolRun, selfHealCount, completedWork });
 
         // Metrics: log self-heal decision
         if (process.env.SC_DEBUG_METRICS) {
@@ -756,6 +855,11 @@ export class Agent {
       }
     }
 
+    if (boundedReviewer && continueLoop && this.options.maxSteps && this._toolRunCount >= this.options.maxSteps) {
+      // An exhausted iteration/cancellation bound cannot expose stale prose
+      // as a completed review when no final response was obtained.
+      this._budgetExceeded = budgetExceeded ?? 'steps';
+    }
     const hitIterationLimit = iterations >= MAX_ITERATIONS;
     const outcome = classifyRunOutcome(toolsUsed, hitIterationLimit);
     for (const line of summarizeRunOutcome(toolsUsed, outcome, MAX_ITERATIONS)) {
