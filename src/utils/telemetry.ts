@@ -690,11 +690,29 @@ function ownProcIds(): Set<string> {
 
 /** Whether a canonical directory is this process's fd directory. */
 function isOwnFdDir(dir: string): boolean {
-  if (dir === '/dev/fd') return true; // macOS fdesc; canonical case from realpath.native
+  if (isDarwinFdesc(dir)) return true;
   const m = /^\/proc\/(\d+)(?:\/task\/(\d+))?\/fd$/.exec(dir);
   if (!m) return false;
   const ids = ownProcIds();
   return ids.has(m[1]!) && (m[2] === undefined || ids.has(m[2]));
+}
+
+/**
+ * Whether a directory entry name selects descriptor `fd`. Linux procfs
+ * rejects leading zeros (`/proc/self/fd/04` is ENOENT); macOS fdesc
+ * (`/dev/fd`) parses any run of digits, so `/dev/fd/04` is fd 4 there.
+ */
+function namesFdNumber(name: string, fd: number, dir: string): boolean {
+  if (name === String(fd)) return true;
+  return isDarwinFdesc(dir) && /^\d+$/.test(name) && Number(name) === fd;
+}
+
+/**
+ * macOS fdesc (`/dev/fd`). realpath.native normally returns the canonical
+ * case; compare without case anyway, as the root volume usually ignores it.
+ */
+function isDarwinFdesc(dir: string): boolean {
+  return process.platform === 'darwin' && dir.toLowerCase() === '/dev/fd';
 }
 
 /**
@@ -710,8 +728,9 @@ function isOwnFdDir(dir: string): boolean {
  * descriptor), so resolving the full path would miss exactly the case it
  * guards. The directory part is resolved with the native realpath, which
  * applies `..` after each symlink and returns the canonical case on
- * case-insensitive volumes. The kernel rejects leading zeros in fd names, so
- * `/dev/fd/04` is not fd 4. On Windows there is no such path.
+ * case-insensitive volumes. Linux rejects leading zeros in fd names, so
+ * `/dev/fd/04` is not fd 4 there; macOS accepts them (see namesFdNumber).
+ * On Windows there is no such path.
  *
  * The verdict holds at check time. A symlink swapped in afterwards by a
  * same-user writer is not covered (the descriptor is not a security
@@ -736,7 +755,7 @@ export function pathNamesDescriptor(path: string, fd: number, cwd: string = proc
     } catch {
       return false; // no such directory: the open fails too
     }
-    if (last === String(fd) && isOwnFdDir(dir)) return true;
+    if (namesFdNumber(last, fd, dir) && isOwnFdDir(dir)) return true;
     const full = dir === '/' ? `/${last}` : `${dir}/${last}`;
     let target: string;
     try {

@@ -922,7 +922,8 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
       );
     } else {
       // macOS: the root volume is usually case-insensitive.
-      spellings.push(`/DEV/fd/${fd}`, `/dev/FD/${fd}`, `/Dev/Fd/${fd}`);
+      // fdesc also accepts leading zeros (CI caught `/dev/fd/0N` on macOS).
+      spellings.push(`/DEV/fd/${fd}`, `/dev/FD/${fd}`, `/Dev/Fd/${fd}`, `/dev/fd/00${fd}`, `/DEV/fd/0${fd}`);
     }
     let reached = 0;
     for (const path of spellings) {
