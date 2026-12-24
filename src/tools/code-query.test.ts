@@ -82,19 +82,23 @@ describe('code_query — analysis output', () => {
       '}',
       '',
       'interface Shape {',
-      '  area(): number;',
+      '  area(): number',
+      '  perimeter(): number;',
       '}',
     ].join('\n');
     mocks.readFile.mockResolvedValue(src);
 
     const out = await exec({ path: 'models.ts' });
-    assert.match(out, /📄 models\.ts \(9 lines, \.ts\)/);
+    assert.match(out, /📄 models\.ts \(10 lines, \.ts\)/);
     assert.match(out, /📋 2 class\(s\):/);
     assert.match(out, /📦 UserService \(line 1\)/);
     assert.match(out, /📐 Shape \(line 7\)/);
-    assert.match(out, /• public getUser\(id: string\): string/);
+    assert.match(out, /• public getUser\(id: string\): string\n/);
     // Signature-only interface members are detected like any other method.
-    assert.match(out, /• public area\(\): number/);
+    // The return type stops at the line end (area has no ';') and at ';', so
+    // neither member swallows what follows it.
+    assert.match(out, /• public area\(\): number\n/);
+    assert.match(out, /• public perimeter\(\): number$/);
   });
 
   test('a Go file reports struct types and methods', async () => {
@@ -188,6 +192,9 @@ describe('code_query — analysis output', () => {
     const src = [
       'pub trait Shape {',
       '    fn area(&self) -> f64;',
+      '    fn scale(&mut self, k: f64);',
+      '    fn boxed(self) -> Box<Self>',
+      '        where Self: Sized;',
       '}',
       '',
       'struct Point {',
@@ -206,13 +213,18 @@ describe('code_query — analysis output', () => {
     mocks.readFile.mockResolvedValue(src);
 
     const out = await exec({ path: 'point.rs' });
-    assert.match(out, /📄 point\.rs \(16 lines, \.rs\)/);
+    assert.match(out, /📄 point\.rs \(19 lines, \.rs\)/);
     assert.match(out, /⭐ Shape \(line 1\)/);
-    // #481: pins the bounded return-type capture — the trait decl has no body,
-    // so without the fix the bullet swallowed the following `}`/`struct` lines.
+    // #481: pins the bounded return-type capture — trait decls have no body,
+    // so without the fix the first bullet swallowed the following lines and
+    // the second signature-only member was never reported.
     assert.match(out, /• private area\(&self\): f64\n/);
-    assert.match(out, /🧱 Point \(line 5\)/);
-    assert.match(out, /📦 Point \(line 9\)/);
+    assert.match(out, /• private scale\(&mut self, k: f64\): \(\)\n/);
+    // A where clause on the next line is not part of the return type.
+    assert.match(out, /• private boxed\(self\): Box<Self>\n/);
+    assert.ok(!out.includes('where'));
+    assert.match(out, /🧱 Point \(line 8\)/);
+    assert.match(out, /📦 Point \(line 12\)/);
     // `new` is the Rust constructor convention — filtered like __init__.
     assert.ok(!out.includes('new(x: f64)'));
     assert.match(out, /• private norm\(&self\): f64/);
