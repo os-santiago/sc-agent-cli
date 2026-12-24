@@ -664,6 +664,21 @@ function linuxAccessMode(fd: number, fdinfoDir = linuxFdinfoDir): 'read' | 'writ
   }
 }
 
+/**
+ * Whether a descriptor is close-on-exec, from the O_CLOEXEC bit of its
+ * /proc/self/fdinfo flags (Linux), or null when that cannot be read.
+ */
+export function linuxCloseOnExec(fd: number, fdinfoDir = linuxFdinfoDir): boolean | null {
+  try {
+    const info = readFileSync(`${fdinfoDir}/${fd}`, 'utf-8');
+    const m = /^flags:\s*([0-7]+)$/m.exec(info);
+    if (!m) return null;
+    return (parseInt(m[1], 8) & 0o2000000) !== 0;
+  } catch {
+    return null;
+  }
+}
+
 /** Targets of every descriptor this process holds, from /proc/self/fd (Linux), or null. */
 function linuxDescriptorTargets(): Map<number, string> | null {
   try {
@@ -742,22 +757,31 @@ export function telemetryDescriptorProblem(fd: number, configPath?: string): str
 
 /**
  * On Linux, open a private copy of the inherited descriptor that refers to
- * the same pipe or file (reopened through /proc/self/fd). The inherited
- * number stays open and untouched: it may also be in use elsewhere, and
- * closing a number the launcher did not really pass would close one of the
- * runtime's own descriptors.
+ * the same pipe or file (reopened through /proc/self/fd), then close the
+ * inherited number (#652).
  *
  * What this buys:
  * - Pipes are reopened O_NONBLOCK, so the final write can never block exit.
- * - The copy is close-on-exec. Node already marks inherited descriptors
- *   close-on-exec at startup, so tool children inherit neither.
+ * - The copy is close-on-exec (Node opens every file with O_CLOEXEC), and
+ *   the inherited number no longer exists, so tool and MCP children inherit
+ *   neither. Node has no fcntl() binding, so it cannot set FD_CLOEXEC on the
+ *   inherited number itself. At startup libuv marks descriptors 0-15, and
+ *   any contiguous run of open descriptors after them, close-on-exec; a
+ *   higher number after a gap (for example `--telemetry-fd 40`) stays
+ *   inheritable. Closing it is the only mechanism Node offers.
+ *
+ * Closing is safe here: the descriptor was already checked by
+ * telemetryDescriptorProblem (not the config file, not a runtime-internal
+ * descriptor), nothing else in scc uses the number, and the copy refers to
+ * the same open pipe or file.
  *
  * What it does NOT buy:
  * - Sockets, such as the socketpair a Node launcher gets from
- *   stdio: 'pipe', cannot be reopened and keep their flags. So do
- *   descriptors on non-Linux platforms. A write to them can block until the
- *   launcher reads, which is why the consumer contract asks for a
- *   concurrent read.
+ *   stdio: 'pipe', cannot be reopened and keep their number and flags. So do
+ *   character devices and descriptors on non-Linux platforms. A write to
+ *   them can block until the launcher reads, which is why the consumer
+ *   contract asks for a concurrent read. If such a descriptor is still
+ *   inheritable, the sink says so on stderr (see linuxCloseOnExec).
  * - Trust model: code running as the same uid, such as tool children in the
  *   sandbox, can still open `/proc/<scc pid>/fd/<n>` for reading or writing
  *   whatever the original mode. It can read, replace or append to the line,
@@ -797,6 +821,11 @@ function privatizeDescriptor(fd: number): PrivatizeResult {
       closeSync(dup);
       throw new Error('descriptor identity changed');
     }
+    // The copy now holds the open pipe or file; drop the inherited number so
+    // spawned children cannot inherit it (#652).
+    try {
+      closeSync(fd);
+    } catch { /* already gone: nothing left to inherit */ }
     return { fd: dup };
   } catch {
     return before.isFIFO()
@@ -857,7 +886,7 @@ export interface TelemetrySinkOptions {
   stderr?: (line: string) => void;
   now?: () => number;
   maxBytes?: number;
-  /** Open a private non-blocking close-on-exec copy of the inherited fd (Linux). Default true. */
+  /** Open a private non-blocking close-on-exec copy of the inherited fd and close the original (Linux). Default true. */
   privatize?: boolean;
   /** The config file path (SC_CONFIG_PATH); telemetry is skipped when the fd is that file. */
   configPath?: string;
@@ -905,6 +934,11 @@ export class TelemetrySink {
       const result = privatizeDescriptor(this.fd);
       if (result.fd === null) {
         this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) ${result.skip}; telemetry skipped`);
+      }
+      if (result.fd !== null && result.fd === this.fd && process.platform === 'linux' && linuxCloseOnExec(result.fd) === false) {
+        // A socket or character device kept at its inherited number. Node
+        // cannot mark it close-on-exec, so spawned children inherit it.
+        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is inheritable by tool children; pass a pipe or file, or a number below 16`);
       }
       this.fd = result.fd;
     }
