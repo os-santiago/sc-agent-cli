@@ -1011,6 +1011,11 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
       assert.equal(vetTelemetryArtifactPath('--audit-log', 'audit.jsonl'), 'audit.jsonl');
       assert.match(notes.at(-1) ?? '', new RegExp(`scc: --summary-file /dev/fd/${fd} names the telemetry descriptor ${fd} \\(--telemetry-fd\\); refused`));
       assert.doesNotThrow(() => fstatSync(fd), 'a refused descriptor is never closed');
+      // The writers open resolve(path): a trailing slash and `..` over a
+      // missing directory reach the descriptor there (CodeRabbit on #655).
+      assert.equal(vetTelemetryArtifactPath('--summary-file', `/dev/fd/${fd}/`), undefined);
+      assert.equal(vetTelemetryArtifactPath('--output-file', `/dev/fd/missing/../${fd}`), undefined);
+      assert.equal(vetTelemetryArtifactPath('--audit-log', `fd/missing/../${fd}`, '/dev'), undefined);
     } finally {
       resetTelemetrySinkForTests();
     }
@@ -1031,6 +1036,14 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--prompt-file', '--summary-file', '/dev/fd/4'], refused, values),
       ['chat', '--prompt-file', '--summary-file', '/dev/fd/4']);
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--output-file', 'm.json'], refused, values), ['chat', '--output-file', 'm.json']);
+    // A short group ending in a value-taking letter consumes the next token,
+    // as commander does (`-qm X` is -q plus -m X); a letter followed by more
+    // letters takes them as its value.
+    const short = new Map(values).set('-m', 'required');
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '-qm', '--summary-file', '/tmp/x'], refused, short),
+      ['chat', '-qm', '--summary-file', '/tmp/x']);
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '-mq', '--summary-file', '/tmp/x'], refused, short), ['chat', '-mq']);
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '-m', '--summary-file'], refused, short), ['chat', '-m', '--summary-file']);
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--', '--summary-file', '/dev/fd/4'], refused, values),
       ['chat', '--', '--summary-file', '/dev/fd/4']);
     assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--summary-file', '/dev/fd/4'], [], values), ['chat', '--summary-file', '/dev/fd/4']);

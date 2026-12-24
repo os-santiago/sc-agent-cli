@@ -752,6 +752,24 @@ export function pathNamesDescriptor(path: string, fd: number, cwd: string = proc
 }
 
 /**
+ * The kind of value option `arg` ends with, as commander parses it. A short
+ * group such as `-qm` is `-q` plus `-m`; when a value-taking letter is last,
+ * it consumes the next token, and when letters follow it they are its value.
+ */
+function consumingOptionKind(
+  arg: string,
+  valueOptions: ReadonlyMap<string, 'required' | 'optional'>,
+): 'required' | 'optional' | undefined {
+  if (!/^-[^-]/.test(arg)) return valueOptions.get(arg);
+  for (let i = 1; i < arg.length; i++) {
+    const kind = valueOptions.get(`-${arg[i]}`);
+    if (kind === undefined) continue;
+    return i === arg.length - 1 ? kind : undefined;
+  }
+  return undefined;
+}
+
+/**
  * Drop refused artifact options from an argv that is handed on, such as the
  * inner `chat` invocation of a devcontainer run (#654). Every occurrence of
  * a refused flag is removed, in both `--flag value` and `--flag=value`
@@ -779,7 +797,7 @@ export function argvWithoutRefusedArtifacts(
     }
     if (refusedFlags.some((flag) => arg.startsWith(`${flag}=`))) continue;
     out.push(arg);
-    const kind = valueOptions.get(arg);
+    const kind = consumingOptionKind(arg, valueOptions);
     if (next !== undefined && (kind === 'required' || (kind === 'optional' && !next.startsWith('-')))) {
       out.push(next);
       i++;
@@ -1147,7 +1165,10 @@ export function vetArtifactPathForFd(
   cwd: string = process.cwd(),
 ): string | undefined {
   if (path === undefined || path === '' || fd === null) return path;
-  if (!pathNamesDescriptor(path, fd, cwd)) return path;
+  // The writers open `resolve(path)` (the manifest writer and AuditLogger),
+  // which drops a trailing slash and folds `..` lexically, so check that
+  // spelling as well as the one the user gave.
+  if (!pathNamesDescriptor(path, fd, cwd) && !pathNamesDescriptor(resolve(cwd, path), fd, cwd)) return path;
   stderr(`scc: ${flag} ${path} names the telemetry descriptor ${fd} (${label}); refused, nothing is written there`);
   return undefined;
 }

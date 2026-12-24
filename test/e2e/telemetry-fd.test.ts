@@ -728,7 +728,9 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     cleanups.push(() => closeSync(cfgFd));
     writeSync(cfgFd, cfgText);
     const r = await new Promise<FdRun>((resolvePromise, reject) => {
-      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3', '--summary-file', '/dev/fd/3'], {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3', '--summary-file', '/dev/fd/3',
+        // The writers open resolve(path): these reach fd 3 there (CodeRabbit on #655).
+        '--output-file', '/dev/fd/missing/../3', '--audit-log', '/dev/fd/3/'], {
         cwd: ws,
         env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl, SC_CONFIG_PATH: '/proc/self/fd/3' })),
         stdio: stdioWith(cfgFd, 3),
@@ -748,6 +750,8 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     assert.equal(r.code, 10, describeFdRun(r));
     assert.match(r.stderr, /telemetry descriptor 3 \(--telemetry-fd\) is the config file/);
     assert.match(r.stderr, /scc: --summary-file \/dev\/fd\/3 names the telemetry descriptor 3 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.match(r.stderr, /scc: --output-file \/dev\/fd\/missing\/\.\.\/3 names the telemetry descriptor 3/);
+    assert.match(r.stderr, /scc: --audit-log \/dev\/fd\/3\/ names the telemetry descriptor 3/);
     const after = Buffer.alloc(fstatSync(cfgFd).size);
     readSync(cfgFd, after, 0, after.length, 0);
     assert.equal(after.toString('utf-8'), cfgText, 'the config file is untouched');
