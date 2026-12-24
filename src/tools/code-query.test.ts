@@ -208,12 +208,15 @@ describe('code_query — analysis output', () => {
       '    fn norm(&self) -> f64 {',
       '        self.x',
       '    }',
+      '    fn bytes(&self) -> [u8; 4] {',
+      '        [0; 4]',
+      '    }',
       '}',
     ].join('\n');
     mocks.readFile.mockResolvedValue(src);
 
     const out = await exec({ path: 'point.rs' });
-    assert.match(out, /📄 point\.rs \(19 lines, \.rs\)/);
+    assert.match(out, /📄 point\.rs \(22 lines, \.rs\)/);
     assert.match(out, /⭐ Shape \(line 1\)/);
     // #481: pins the bounded return-type capture — trait decls have no body,
     // so without the fix the first bullet swallowed the following lines and
@@ -228,6 +231,8 @@ describe('code_query — analysis output', () => {
     // `new` is the Rust constructor convention — filtered like __init__.
     assert.ok(!out.includes('new(x: f64)'));
     assert.match(out, /• private norm\(&self\): f64/);
+    // The ';' bound does not cut an array return type.
+    assert.match(out, /• private bytes\(&self\): \[u8; 4\]$/);
   });
 
   test('a Go file detects interface types', async () => {

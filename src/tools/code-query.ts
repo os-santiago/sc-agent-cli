@@ -46,7 +46,7 @@ const EXT_PATTERNS: Record<string, { class: RegExp; method: RegExp; comment: Reg
   },
   '.rs': {
     class: /^\s*(pub\s+)?(trait|struct|impl)\s+(\w+)/m,
-    method: /^\s*(pub\s+|fn\s+)?(fn)\s+(\w+)\s*\(([^)]*)\)\s*(->\s*[^{;\n]+)?/gm,
+    method: /^\s*(pub\s+|fn\s+)?(fn)\s+(\w+)\s*\(([^)]*)\)\s*(->\s*(?:\[[^\]\n]*\]|[^{;\n[])+)?/gm,
     comment: /\/\/.*|\/\/!.*|\/\*[\s\S]*?\*\//g,
   },
 };
@@ -123,7 +123,8 @@ function parseMethods(code: string, lang: string): ParsedMethod[] {
       const params = match[4] || '';
       // The .ts and .rs return-type groups stop at ';' and at end of line, so a
       // signature-only member (interface/trait decl without a body) cannot
-      // swallow the members that follow it.
+      // swallow the members that follow it. The .rs group still accepts a ';'
+      // inside an array type such as [u8; 4].
       const returnType = match[5]?.trim().replace(/^->\s*/, '') || '()';
       const visibility = originalLine.trim().startsWith('pub') ? 'pub' : 'private';
       if (name && name !== 'new') {
