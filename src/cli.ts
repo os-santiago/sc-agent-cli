@@ -19,7 +19,7 @@ import { classifyError } from './utils/exit-codes.js';
 import { isAgentRole, AGENT_ROLES } from './core/roles.js';
 import type { AgentRole } from './core/roles.js';
 import type { DevcontainerRunInfo } from './core/devcontainer.js';
-import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv, commanderValueOptions, getTelemetrySink, telemetryErrorClass } from './utils/telemetry.js';
+import { installTelemetrySink, resolveEngineRevision, telemetryFdFromArgv, commanderValueOptions, getTelemetrySink, telemetryErrorClass, vetTelemetryArtifactPath, argvWithoutRefusedArtifacts } from './utils/telemetry.js';
 
 const require = createRequire(import.meta.url);
 const { version: packageVersion } = require('../package.json') as { version: string };
@@ -62,15 +62,17 @@ program
   .option('--prompt-file <path>', 'Read the prompt from a file (use "-" to read from stdin). Mutually exclusive with the prompt argument.')
   .action(async (prompt: string | undefined, options) => {
     try {
-      // #654: an artifact path naming the telemetry descriptor is refused
-      // with a stderr note. On Linux that number is closed at startup and can
-      // be reused for one of scc's own descriptors, so the manifest or audit
-      // log would be lost or land somewhere else.
-      const telemetrySink = getTelemetrySink();
-      if (telemetrySink) {
-        options.summaryFile = telemetrySink.vetArtifactPath('--summary-file', options.summaryFile);
-        options.outputFile = telemetrySink.vetArtifactPath('--output-file', options.outputFile);
-        options.auditLog = telemetrySink.vetArtifactPath('--audit-log', options.auditLog);
+      // #654: an artifact path naming the requested telemetry descriptor is
+      // refused with a stderr note, whether or not telemetry is enabled. On
+      // Linux the number is closed at startup and can be reused for one of
+      // scc's own descriptors; a refused descriptor (such as the config file)
+      // stays open and would be overwritten.
+      const refusedArtifacts: Array<{ flag: string; path: string }> = [];
+      for (const [flag, key] of [['--summary-file', 'summaryFile'], ['--output-file', 'outputFile'], ['--audit-log', 'auditLog']] as const) {
+        const path: unknown = options[key];
+        if (typeof path !== 'string') continue;
+        options[key] = vetTelemetryArtifactPath(flag, path);
+        if (options[key] === undefined) refusedArtifacts.push({ flag, path });
       }
 
       // --devcontainer (#421): execute the agent loop inside the repo
@@ -95,7 +97,8 @@ program
         } else {
           const outcome = await dc.orchestrateDevcontainer({
             workspaceRoot: process.cwd(),
-            argv: process.argv.slice(2),
+            // The inner run must not get back the paths refused above (#654).
+            argv: argvWithoutRefusedArtifacts(process.argv.slice(2), refusedArtifacts, commanderValueOptions(allCommands(program))),
             auditLogPath: options.auditLog,
             quiet: Boolean(options.quiet) || options.outputFormat === 'json',
             env: process.env,

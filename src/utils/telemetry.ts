@@ -710,9 +710,50 @@ export function pathNamesDescriptor(path: string, fd: number, cwd: string = proc
     } catch {
       return false;
     }
-    current = resolve(dirname(current), target);
+    // Resolve a relative target from the directory that really holds the
+    // link: its lexical parent may be (or pass through) a directory symlink.
+    let parent = dirname(current);
+    try {
+      parent = realpathSync(parent);
+    } catch { /* keep the lexical parent */ }
+    current = resolve(parent, target);
   }
   return false;
+}
+
+/**
+ * Drop refused artifact options from an argv that is handed on, such as the
+ * inner `chat` invocation of a devcontainer run (#654). Both `--flag value`
+ * and `--flag=value` are removed when the value is a refused path. Tokens
+ * other options consume as their value, and everything after `--`, are kept.
+ */
+export function argvWithoutRefusedArtifacts(
+  argv: readonly string[],
+  refused: ReadonlyArray<{ flag: string; path: string }>,
+  valueOptions: ReadonlyMap<string, 'required' | 'optional'> = new Map(),
+): string[] {
+  if (refused.length === 0) return argv.slice();
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    const next = argv[i + 1];
+    if (refused.some((r) => r.flag === arg && r.path === next)) {
+      i++;
+      continue;
+    }
+    if (refused.some((r) => arg === `${r.flag}=${r.path}`)) continue;
+    out.push(arg);
+    const kind = valueOptions.get(arg);
+    if (next !== undefined && (kind === 'required' || (kind === 'optional' && !next.startsWith('-')))) {
+      out.push(next);
+      i++;
+    }
+  }
+  return out;
 }
 
 /** Targets of every descriptor this process holds, from /proc/self/fd (Linux), or null. */
@@ -997,19 +1038,11 @@ export class TelemetrySink {
   }
 
   /**
-   * Vet an artifact path (`--summary-file`, `--output-file`, `--audit-log`)
-   * against the telemetry descriptor (#654). A path naming the telemetry
-   * number (`/dev/fd/<n>`, `/proc/self/fd/<n>`, ...) is refused with a stderr
-   * note and undefined is returned, so nothing is written there. On Linux
-   * that number is closed at startup and can be reused for one of scc's own
-   * descriptors; elsewhere the artifact would interleave with the line.
-   * Any other path is returned unchanged.
+   * Vet an artifact path against the number the launcher passed (#654); see
+   * vetArtifactPathForFd. This applies whether or not the sink is enabled.
    */
   vetArtifactPath(flag: string, path: string | undefined, cwd: string = process.cwd()): string | undefined {
-    if (path === undefined || path === '' || this.fd === null || this.requestedFd === null) return path;
-    if (!pathNamesDescriptor(path, this.requestedFd, cwd)) return path;
-    this.stderr(`scc: ${flag} ${path} names the telemetry descriptor ${this.requestedFd} (${this.label}); refused, nothing is written there`);
-    return undefined;
+    return vetArtifactPathForFd(this.requestedFd, this.label, this.stderr, flag, path, cwd);
   }
 
   setSource(source: () => TelemetryRunData | null): void {
@@ -1071,7 +1104,44 @@ export class TelemetrySink {
   }
 }
 
+/**
+ * Vet an artifact path (`--summary-file`, `--output-file`, `--audit-log`)
+ * against the telemetry number `fd` (#654). A path naming it
+ * (`/dev/fd/<n>`, `/proc/self/fd/<n>`, ...) is refused with a stderr note and
+ * undefined is returned, so nothing is written there. Any other path is
+ * returned unchanged. This holds whatever became of the descriptor:
+ * - privatized: the number is closed at startup and can be reused for one of
+ *   scc's own descriptors;
+ * - kept: the artifact would interleave with the line;
+ * - refused (for example the config file): it is left open, and the artifact
+ *   would overwrite or append to it;
+ * - not open: a later scc-internal descriptor can take the number.
+ */
+export function vetArtifactPathForFd(
+  fd: number | null,
+  label: string,
+  stderr: (line: string) => void,
+  flag: string,
+  path: string | undefined,
+  cwd: string = process.cwd(),
+): string | undefined {
+  if (path === undefined || path === '' || fd === null) return path;
+  if (!pathNamesDescriptor(path, fd, cwd)) return path;
+  stderr(`scc: ${flag} ${path} names the telemetry descriptor ${fd} (${label}); refused, nothing is written there`);
+  return undefined;
+}
+
 let activeSink: TelemetrySink | null = null;
+let requestedTelemetry: { fd: number; label: string; stderr: (line: string) => void } | null = null;
+
+/**
+ * Vet an artifact path against the telemetry number requested at install
+ * time (#654), even when the sink was disabled. See vetArtifactPathForFd.
+ */
+export function vetTelemetryArtifactPath(flag: string, path: string | undefined, cwd: string = process.cwd()): string | undefined {
+  if (!requestedTelemetry) return path;
+  return vetArtifactPathForFd(requestedTelemetry.fd, requestedTelemetry.label, requestedTelemetry.stderr, flag, path, cwd);
+}
 
 /** The process-wide sink installed by the CLI, if any. */
 export function getTelemetrySink(): TelemetrySink | null {
@@ -1098,6 +1168,7 @@ export function installTelemetrySink(
     return null;
   }
   if (parsed.fd === null) return null;
+  requestedTelemetry = { fd: parsed.fd, label: source, stderr };
   const sink = new TelemetrySink({ ...options, stderr, fd: parsed.fd, source });
   if (!sink.enabled) return null;
   activeSink = sink;
@@ -1123,4 +1194,5 @@ export function installTelemetrySink(
 /** Test hook: forget the process-wide sink. */
 export function resetTelemetrySinkForTests(): void {
   activeSink = null;
+  requestedTelemetry = null;
 }

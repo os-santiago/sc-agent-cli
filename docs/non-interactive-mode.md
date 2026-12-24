@@ -258,7 +258,9 @@ Guarantees:
   one) is refused with a stderr note, such as `scc: --summary-file
   /dev/fd/4 names the telemetry descriptor 4 (--telemetry-fd); refused,
   nothing is written there`; the run and the other artifacts are unchanged
-  (#654). It is not a security boundary (see the trust model below).
+  (#654). This holds even when telemetry refuses the descriptor (for
+  example because it is the config file, which stays open), and a
+  `--devcontainer` run does not pass refused paths to the inner run. It is not a security boundary (see the trust model below).
   - Pipes must be write-only. A descriptor that can also read, such as a
     FIFO opened with `exec 5<>fifo` (`O_RDWR`), is refused with a stderr
     note. A refused descriptor is never closed.

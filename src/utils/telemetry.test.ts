@@ -39,6 +39,8 @@ import {
   TELEMETRY_WRITE_DEADLINE_MS,
   linuxCloseOnExec,
   pathNamesDescriptor,
+  argvWithoutRefusedArtifacts,
+  vetTelemetryArtifactPath,
 } from './telemetry.js';
 import { ProviderFailoverError } from '../core/failover.js';
 
@@ -930,6 +932,68 @@ describe('artifact paths naming the telemetry descriptor (#654)', () => {
     assert.match(notes.join('\n'), new RegExp(`names the telemetry descriptor ${fd} \\(${TELEMETRY_FD_ENV}\\)`));
     assert.equal(sink.flush(0), true, 'telemetry itself is unaffected');
     assert.equal(readFileSync(join(dir, 'telemetry.jsonl'), 'utf-8').split('\n').filter(Boolean).length, 1);
+  });
+
+  // CodeRabbit on #655: a relative link target resolves from the directory
+  // that really holds the link, not from its lexical parent.
+  test.skipIf(process.platform !== 'linux')('pathNamesDescriptor: a relative link target behind a directory symlink', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
+    mkdirSync(join(dir, 'actual', 'deep'), { recursive: true });
+    symlinkSync(join(dir, 'actual', 'deep'), join(dir, 'alias'));
+    symlinkSync('../fds/7', join(dir, 'actual', 'deep', 'artifact'));
+    // Case 1: the lexical sibling `fds` is the fd directory, the real one is a
+    // plain directory holding a regular file `7`: not a descriptor.
+    symlinkSync('/dev/fd', join(dir, 'fds'));
+    mkdirSync(join(dir, 'actual', 'fds'));
+    writeFileSync(join(dir, 'actual', 'fds', '7'), 'plain');
+    assert.equal(pathNamesDescriptor(join(dir, 'alias', 'artifact'), 7), false);
+    // Case 2: the real sibling is the fd directory, the lexical one is absent.
+    rmSync(join(dir, 'fds'));
+    rmSync(join(dir, 'actual', 'fds'), { recursive: true });
+    symlinkSync('/dev/fd', join(dir, 'actual', 'fds'));
+    assert.equal(pathNamesDescriptor(join(dir, 'alias', 'artifact'), 7), true);
+  });
+
+  // CodeRabbit on #655: the veto applies to the requested number even when
+  // the sink refused it, for example because it is the config file.
+  test.skipIf(process.platform === 'win32')('vetTelemetryArtifactPath: a refused descriptor (the config file) is still protected', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-art-'));
+    const cfg = join(dir, 'config.json');
+    writeFileSync(cfg, '{}');
+    const fd = openSync(cfg, 'r');
+    opened.push(fd);
+    const notes: string[] = [];
+    const stderr = (l: string) => notes.push(l);
+    try {
+      assert.equal(installTelemetrySink(String(fd), {}, { stderr, configPath: `/proc/self/fd/${fd}` }), null);
+      assert.match(notes.join('\n'), /is the config file/);
+      assert.equal(vetTelemetryArtifactPath('--summary-file', `/dev/fd/${fd}`), undefined);
+      assert.equal(vetTelemetryArtifactPath('--audit-log', 'audit.jsonl'), 'audit.jsonl');
+      assert.match(notes.at(-1) ?? '', new RegExp(`scc: --summary-file /dev/fd/${fd} names the telemetry descriptor ${fd} \\(--telemetry-fd\\); refused`));
+      assert.doesNotThrow(() => fstatSync(fd), 'a refused descriptor is never closed');
+    } finally {
+      resetTelemetrySinkForTests();
+    }
+    assert.equal(vetTelemetryArtifactPath('--summary-file', `/dev/fd/${fd}`), `/dev/fd/${fd}`, 'nothing requested, nothing refused');
+  });
+
+  test('argvWithoutRefusedArtifacts: drops both spellings, keeps values and the -- tail', () => {
+    const refused = [{ flag: '--summary-file', path: '/dev/fd/4' }, { flag: '--audit-log', path: '/proc/self/fd/4' }];
+    const values = new Map<string, 'required' | 'optional'>([['--prompt-file', 'required'], ['--summary-file', 'required'], ['--output-file', 'required']]);
+    assert.deepEqual(
+      argvWithoutRefusedArtifacts(
+        ['chat', '--devcontainer', '--telemetry-fd', '4', '--summary-file', '/dev/fd/4', '--audit-log=/proc/self/fd/4', '--output-file', 'run.json', '-q'],
+        refused, values),
+      ['chat', '--devcontainer', '--telemetry-fd', '4', '--output-file', 'run.json', '-q'],
+    );
+    // A token another option consumes is its value, not a refused option.
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--prompt-file', '--summary-file', '/dev/fd/4'], refused, values),
+      ['chat', '--prompt-file', '--summary-file', '/dev/fd/4']);
+    // An unrefused path for the same flag is kept.
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--summary-file', 'm.json'], refused, values), ['chat', '--summary-file', 'm.json']);
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--', '--summary-file', '/dev/fd/4'], refused, values),
+      ['chat', '--', '--summary-file', '/dev/fd/4']);
+    assert.deepEqual(argvWithoutRefusedArtifacts(['chat', '--summary-file', '/dev/fd/4'], [], values), ['chat', '--summary-file', '/dev/fd/4']);
   });
 
   test('a disabled sink refuses nothing', () => {

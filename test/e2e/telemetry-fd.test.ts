@@ -716,6 +716,41 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     assert.equal(telemetryOf(r).exitKind, 'success');
   });
 
+  // CodeRabbit on #655: a descriptor telemetry refuses (here the config
+  // file) stays open, so an artifact path naming it would overwrite the
+  // config. The veto applies to the requested number regardless.
+  linux('an artifact path naming a refused telemetry descriptor (the config file) is refused too', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    const cfgPath = join(ws, 'launcher-config.json');
+    const cfgText = '{\n  "permissions": {}\n}\n';
+    await writeFile(cfgPath, cfgText);
+    const cfgFd = openSync(cfgPath, 'r');
+    cleanups.push(() => closeSync(cfgFd));
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3', '--summary-file', '/dev/fd/3'], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl, SC_CONFIG_PATH: '/proc/self/fd/3' })),
+        stdio: stdioWith(cfgFd, 3),
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolvePromise({ code, signal, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw: '' });
+      });
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.match(r.stderr, /telemetry descriptor 3 \(--telemetry-fd\) is the config file/);
+    assert.match(r.stderr, /scc: --summary-file \/dev\/fd\/3 names the telemetry descriptor 3 \(--telemetry-fd\); refused, nothing is written there/);
+    assert.equal(await readFile(cfgPath, 'utf-8'), cfgText, 'the config file is untouched');
+    assert.equal(lastManifest(r.stdout).exit_reason, 'no_changes');
+  });
+
   linux('a full FIFO is retried until the reader drains it (EAGAIN), and the line arrives whole', async () => {
     const fifo = makeFifo();
     cleanups.push(fifo.dispose);
