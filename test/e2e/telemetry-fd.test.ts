@@ -721,11 +721,12 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
   // config. The veto applies to the requested number regardless.
   linux('an artifact path naming a refused telemetry descriptor (the config file) is refused too', async () => {
     const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
-    const cfgPath = join(ws, 'launcher-config.json');
+    // One descriptor for create, write and read-back: the path is never
+    // reopened, so the check below reads exactly the file scc was handed.
     const cfgText = '{\n  "permissions": {}\n}\n';
-    await writeFile(cfgPath, cfgText);
-    const cfgFd = openSync(cfgPath, 'r');
+    const cfgFd = openSync(join(ws, 'launcher-config.json'), 'wx+');
     cleanups.push(() => closeSync(cfgFd));
+    writeSync(cfgFd, cfgText);
     const r = await new Promise<FdRun>((resolvePromise, reject) => {
       const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '3', '--summary-file', '/dev/fd/3'], {
         cwd: ws,
@@ -747,7 +748,9 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     assert.equal(r.code, 10, describeFdRun(r));
     assert.match(r.stderr, /telemetry descriptor 3 \(--telemetry-fd\) is the config file/);
     assert.match(r.stderr, /scc: --summary-file \/dev\/fd\/3 names the telemetry descriptor 3 \(--telemetry-fd\); refused, nothing is written there/);
-    assert.equal(await readFile(cfgPath, 'utf-8'), cfgText, 'the config file is untouched');
+    const after = Buffer.alloc(fstatSync(cfgFd).size);
+    readSync(cfgFd, after, 0, after.length, 0);
+    assert.equal(after.toString('utf-8'), cfgText, 'the config file is untouched');
     assert.equal(lastManifest(r.stdout).exit_reason, 'no_changes');
   });
 
