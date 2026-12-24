@@ -577,13 +577,15 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
     cleanups.push(fifo.dispose);
     const { ws, provider } = await fixture(
       [
-        { kind: 'message', toolCalls: [{ name: 'run_shell', arguments: { command: 'ls -l /proc/self/fd > fds.txt; echo FORGED_TELEMETRY >&40; echo done' } }] },
+        // Delayed so scc is still alive (request in flight) when its table is read.
+        { kind: 'message', delayMs: 1500, toolCalls: [{ name: 'run_shell', arguments: { command: 'ls -l /proc/self/fd > fds.txt; echo FORGED_TELEMETRY >&40; echo done' } }] },
         { kind: 'message', toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'a' } }] },
         { kind: 'message', content: 'Done.' },
       ],
       'Create a.txt.',
     );
     let seen: Array<{ fd: number; flags: number }> = [];
+    let watch: Promise<void> = Promise.resolve();
     const r = await runWithFifo({
       args: ['chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '40'],
       cwd: ws,
@@ -591,16 +593,18 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
       fifo,
       fd: 40,
       onSpawn: (child) => {
-        void (async () => {
+        // Kept and awaited below, so no assertion on `seen` races the watcher.
+        watch = (async () => {
           const deadline = Date.now() + 10_000;
           while (!provider.requests.some((q) => q.url.endsWith('/chat/completions'))) {
             if (Date.now() > deadline) return;
             await new Promise((res) => setTimeout(res, 25));
           }
           seen = descriptorsOn(child.pid!, fifo.path);
-        })();
+        })().catch(() => { /* scc already gone: `seen` stays empty and the assertion reports it */ });
       },
     });
+    await watch;
     assert.equal(r.code, 0, describeFdRun(r));
     const listing = await readFile(join(ws, 'fds.txt'), 'utf-8');
     assert.match(listing, / 0 -> /, `the child listed its descriptors\n${listing}`);
