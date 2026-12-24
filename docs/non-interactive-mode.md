@@ -244,18 +244,29 @@ Guarantees:
   On other platforms scc cannot tell an inherited pipe from a
   runtime-internal one, so pass only a descriptor you opened.
 - **Launcher-owned, not tamper-proof.** On Linux, scc opens at startup a
-  private non-blocking, close-on-exec copy of an inherited pipe or file and
-  writes through it. The inherited number itself is never closed. Tool
-  children do not inherit either one, because Node marks inherited
-  descriptors close-on-exec. It is not a security boundary (see the trust
-  model below).
+  private non-blocking, close-on-exec copy of an inherited pipe or file,
+  closes the inherited number, and writes through the copy. Tool and MCP
+  children therefore inherit neither, whatever the number. Node cannot set
+  `FD_CLOEXEC` on an inherited descriptor (it has no `fcntl()`), and libuv
+  marks only descriptors 0–15, plus any contiguous run of open descriptors
+  after them, close-on-exec at startup; closing the number is what keeps a
+  higher one, such as `--telemetry-fd 40`, out of children. Do not also name
+  the telemetry number elsewhere on the command line (for example
+  `--summary-file /dev/fd/<n>`): it is closed at startup. It is not a
+  security boundary (see the trust model below).
+  - Pipes must be write-only. A descriptor that can also read, such as a
+    FIFO opened with `exec 5<>fifo` (`O_RDWR`), is refused with a stderr
+    note. A refused descriptor is never closed.
   - A pipe copy cannot block exit. A pipe that cannot be reopened
     non-blocking is skipped with a stderr note.
   - A read-only descriptor is never made writable.
-  - Sockets keep their own flags, and so does any descriptor on macOS or
-    Windows. A Node launcher's `stdio: 'pipe'` is a socketpair. The write to
-    these can block until the launcher reads, so read concurrently (consumer
-    contract, item 1).
+  - Sockets and character devices keep their own number and flags, and so
+    does any descriptor on macOS or Windows. A Node launcher's
+    `stdio: 'pipe'` is a socketpair. The write to these can block until the
+    launcher reads, so read concurrently (consumer contract, item 1). On
+    Linux, if such a descriptor is still inheritable (a number above 15
+    after a gap), scc says so on stderr and children can inherit it: pass a
+    pipe or file, or a number below 16.
 - **Delegation.** With `--devcontainer`, a host process that delegates the
   run into the container writes no summary (record it as unavailable).
 - **Additive.** The stdout manifest and `--summary-file` keep their v1 shape.

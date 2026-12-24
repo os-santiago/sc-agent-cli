@@ -4,6 +4,7 @@
 import { afterEach, describe, test } from 'vitest';
 import assert from 'node:assert/strict';
 import { closeSync, constants as fsConstants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +37,7 @@ import {
   commanderValueOptions,
   writeAll,
   TELEMETRY_WRITE_DEADLINE_MS,
+  linuxCloseOnExec,
 } from './telemetry.js';
 import { ProviderFailoverError } from '../core/failover.js';
 
@@ -490,7 +492,29 @@ describe('descriptor handling', () => {
     const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
     assert.equal(sink.flush(0), false);
     assert.equal(fstatSync(fd).size, sizeBefore, 'the file is unchanged');
+    assert.doesNotThrow(() => fstatSync(fd), 'a descriptor that is not reopened is never closed');
     assert.match(notes.join('\n'), /telemetry write to descriptor \d+ failed/);
+  });
+
+  test.skipIf(process.platform !== 'linux')('linux: an O_RDWR FIFO is refused and left open (pipes must be write-only)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
+    const path = join(dir, 'telemetry.fifo');
+    assert.equal(spawnSync('mkfifo', [path]).status, 0);
+    // The `exec 5<>fifo` idiom: one descriptor that can read and write.
+    const fd = openSync(path, fsConstants.O_RDWR | fsConstants.O_NONBLOCK);
+    opened.push(fd);
+    const notes: string[] = [];
+    const sink = new TelemetrySink({ fd, stderr: (l) => notes.push(l) });
+    assert.equal(sink.enabled, false);
+    assert.match(notes.join('\n'), /is not the write end of a pipe; telemetry skipped/);
+    assert.doesNotThrow(() => fstatSync(fd), 'a refused descriptor is never closed');
+  });
+
+  test.skipIf(process.platform !== 'linux')('linux: linuxCloseOnExec reads the O_CLOEXEC bit', () => {
+    const fd = openSync(SCHEMA_PATH, 'r'); // Node opens every file O_CLOEXEC
+    opened.push(fd);
+    assert.equal(linuxCloseOnExec(fd), true);
+    assert.equal(linuxCloseOnExec(fd, join(tmpdir(), 'scc-no-fdinfo-dir')), null);
   });
 
   test('a throwing source still yields a valid (empty-run) summary', () => {
@@ -501,7 +525,7 @@ describe('descriptor handling', () => {
     assert.equal(s.runStarted, false);
   });
 
-  test.skipIf(process.platform !== 'linux')('linux: the sink writes through a private copy and leaves the inherited number open', () => {
+  test.skipIf(process.platform !== 'linux')('linux: the sink writes through a private copy and closes the inherited number', () => {
     dir = mkdtempSync(join(tmpdir(), 'scc-telemetry-'));
     // The test keeps its own read descriptor; the launcher-side descriptor
     // handed to the sink is a second open of the same file.
@@ -511,7 +535,9 @@ describe('descriptor handling', () => {
     opened.push(fd);
     writeSync(fd, 'launcher-header\n');
     const sink = new TelemetrySink({ fd });
-    assert.doesNotThrow(() => fstatSync(fd), 'the inherited number is never closed');
+    // The sink closed it: forget it so afterEach never closes a reused number.
+    opened.splice(opened.indexOf(fd), 1);
+    assert.throws(() => fstatSync(fd), /EBADF/, 'the inherited number is closed so children cannot inherit it (#652)');
     assert.equal(sink.flush(0), true);
     const [header, line] = readFd(reader).split('\n');
     assert.equal(header, 'launcher-header', 'a file descriptor is appended to, never overwritten');

@@ -457,7 +457,21 @@ function fillFifo(fifo: Fifo): number {
 }
 
 /**
- * Spawn the bin with the FIFO's write end as descriptor 3. The test keeps
+ * The stdio array that puts `entry` at descriptor `fd` (default 3). The
+ * descriptors between 3 and `fd` are left closed, so a high number sits
+ * after a gap: libuv marks only 0-15 and the contiguous run after them
+ * close-on-exec at startup, so such a number is inheritable unless scc
+ * closes it (#652).
+ */
+function stdioWith(entry: 'pipe' | number, fd = 3): Array<'pipe' | 'ignore' | number> {
+  const stdio: Array<'pipe' | 'ignore' | number> = ['pipe', 'pipe', 'pipe'];
+  while (stdio.length < fd) stdio.push('ignore');
+  stdio.push(entry);
+  return stdio;
+}
+
+/**
+ * Spawn the bin with the FIFO's write end as descriptor `fd` (default 3). The test keeps
  * the read end; `startReadingAt` delays reading until the given promise
  * settles (used to keep the FIFO full while scc writes).
  */
@@ -466,6 +480,7 @@ function runWithFifo(opts: {
   cwd: string;
   env: Record<string, string | undefined>;
   fifo: Fifo;
+  fd?: number;
   onSpawn?: (child: ChildProcess, out: { stdout: () => string }) => void;
   startReadingAt?: (out: { stdout: () => string }) => Promise<void>;
 }): Promise<FdRun & { raw: Buffer }> {
@@ -473,7 +488,7 @@ function runWithFifo(opts: {
     const child = spawn(process.execPath, [CLI_BIN, ...opts.args], {
       cwd: opts.cwd,
       env: cleanEnv(opts.env),
-      stdio: ['pipe', 'pipe', 'pipe', opts.fifo.writeFd],
+      stdio: stdioWith(opts.fifo.writeFd, opts.fd),
     });
     // Only the child holds a write end now, so EOF follows its exit.
     closeSync(opts.fifo.writeFd);
@@ -521,7 +536,7 @@ function descriptorsOn(pid: number, path: string): Array<{ fd: number; flags: nu
 }
 
 describe('--telemetry-fd: a real FIFO (Linux)', () => {
-  linux('scc adds a non-blocking close-on-exec copy of the FIFO and leaves fd 3 open', async () => {
+  linux('scc replaces fd 3 with a non-blocking close-on-exec copy of the FIFO', async () => {
     const fifo = makeFifo();
     cleanups.push(fifo.dispose);
     const { ws, provider } = await fixture([{ kind: 'message', content: '4.', delayMs: 1500 }]);
@@ -544,14 +559,93 @@ describe('--telemetry-fd: a real FIFO (Linux)', () => {
       },
     });
     assert.equal(r.code, 10, describeFdRun(r));
-    assert.equal(seen.length, 2, `expected fd 3 and one private copy on the FIFO, saw ${JSON.stringify(seen)}`);
-    const inherited = seen.find((d) => d.fd === 3);
-    const copy = seen.find((d) => d.fd !== 3);
-    assert.ok(inherited, 'the inherited number is never closed');
-    assert.ok(copy, 'a private copy exists');
+    assert.equal(seen.length, 1, `expected only the private copy on the FIFO, saw ${JSON.stringify(seen)}`);
+    const [copy] = seen;
+    assert.notEqual(copy.fd, 3, 'the inherited number is closed (#652)');
     assert.ok(copy.flags & fsConstants.O_NONBLOCK, `copy must be O_NONBLOCK (flags ${copy.flags.toString(8)})`);
     assert.ok(copy.flags & 0o2000000, `copy must be O_CLOEXEC (flags ${copy.flags.toString(8)})`);
-    assert.ok(inherited.flags & 0o2000000, 'Node marks the inherited number close-on-exec');
+    assert.equal(telemetryOf(r).exitKind, 'no_changes');
+  });
+
+  // #652: a descriptor above 15 after a gap is not marked close-on-exec by
+  // libuv at startup, so before the fix tool children inherited the write
+  // end and could hold the launcher's pipe open. The tool child lists its own
+  // /proc/self/fd into the workspace; neither the inherited number nor the
+  // private copy may appear there.
+  linux('tool children do not see a high telemetry descriptor (/proc/self/fd)', async () => {
+    const fifo = makeFifo();
+    cleanups.push(fifo.dispose);
+    const { ws, provider } = await fixture(
+      [
+        // Delayed so scc is still alive (request in flight) when its table is read.
+        { kind: 'message', delayMs: 1500, toolCalls: [{ name: 'run_shell', arguments: { command: 'ls -l /proc/self/fd > fds.txt; echo FORGED_TELEMETRY >&40; echo done' } }] },
+        { kind: 'message', toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'a' } }] },
+        { kind: 'message', content: 'Done.' },
+      ],
+      'Create a.txt.',
+    );
+    let seen: Array<{ fd: number; flags: number }> = [];
+    let watch: Promise<void> = Promise.resolve();
+    const r = await runWithFifo({
+      args: ['chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '40'],
+      cwd: ws,
+      env: chatEnv(ws, { SC_BASE_URL: provider.baseUrl }),
+      fifo,
+      fd: 40,
+      onSpawn: (child) => {
+        // Kept and awaited below, so no assertion on `seen` races the watcher.
+        watch = (async () => {
+          const deadline = Date.now() + 10_000;
+          while (!provider.requests.some((q) => q.url.endsWith('/chat/completions'))) {
+            if (Date.now() > deadline) return;
+            await new Promise((res) => setTimeout(res, 25));
+          }
+          seen = descriptorsOn(child.pid!, fifo.path);
+        })().catch(() => { /* scc already gone: `seen` stays empty and the assertion reports it */ });
+      },
+    });
+    await watch;
+    assert.equal(r.code, 0, describeFdRun(r));
+    const listing = await readFile(join(ws, 'fds.txt'), 'utf-8');
+    assert.match(listing, / 0 -> /, `the child listed its descriptors\n${listing}`);
+    assert.doesNotMatch(listing, / 40 -> /, `the child inherited descriptor 40\n${listing}`);
+    assert.ok(!listing.includes(fifo.path), `the child holds a descriptor on the telemetry FIFO\n${listing}`);
+    assert.equal(seen.length, 1, `scc holds only its private copy, saw ${JSON.stringify(seen)}`);
+    assert.notEqual(seen[0].fd, 40);
+    assert.doesNotMatch(r.telemetryRaw, /FORGED_TELEMETRY/);
+    assert.doesNotMatch(r.stderr, /inheritable by tool children/);
+    assert.equal(telemetryOf(r).exitKind, 'success');
+  });
+
+  // A socket cannot be reopened, so a high socket descriptor keeps its number
+  // and stays inheritable (Node has no fcntl). scc says so on stderr and
+  // still writes the line.
+  linux('a high socket descriptor still works and is reported as inheritable', async () => {
+    const { ws, provider } = await fixture([{ kind: 'message', content: '4.' }]);
+    const r = await new Promise<FdRun>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_BIN, 'chat', '-q', '-y', '--prompt-file', 'prompt.md', '--telemetry-fd', '40'], {
+        cwd: ws,
+        env: cleanEnv(chatEnv(ws, { SC_BASE_URL: provider.baseUrl })),
+        stdio: stdioWith('pipe', 40),
+      });
+      let stdout = '';
+      let stderr = '';
+      let telemetryRaw = '';
+      child.stdout!.setEncoding('utf8').on('data', (d: string) => { stdout += d; });
+      child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr += d; });
+      const sock = (child.stdio as ReadonlyArray<unknown>)[40] as NodeJS.ReadableStream;
+      sock.setEncoding('utf8');
+      sock.on('data', (d: string) => { telemetryRaw += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolvePromise({ code, signal, stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), telemetryRaw });
+      });
+      child.stdin!.end();
+    });
+    assert.equal(r.code, 10, describeFdRun(r));
+    assert.match(r.stderr, /telemetry descriptor 40 \(--telemetry-fd\) is inheritable by tool children/);
     assert.equal(telemetryOf(r).exitKind, 'no_changes');
   });
 
