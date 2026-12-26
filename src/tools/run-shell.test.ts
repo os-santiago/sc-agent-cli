@@ -381,9 +381,10 @@ describe.skipIf(!hasBwrap())('run_shell inside a real bwrap sandbox', () => {
     const { ctx, rt } = sandboxedCtx();
     try {
       await assert.rejects(
-        // LC_ALL=C keeps the child's errno text English so the fs-violation
-        // stderr regex matches regardless of the developer's locale (#574).
-        exec({ command: 'LC_ALL=C touch /etc/sc-agent-probe-marker' }, ctx),
+        // Relies on the harness LC_ALL=C pin (vitest.config.ts, #574). Do not
+        // add a per-command locale override here: production detection is
+        // still English-only (#658) and that must stay visible.
+        exec({ command: 'touch /etc/sc-agent-probe-marker' }, ctx),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /Command exited with code/);
