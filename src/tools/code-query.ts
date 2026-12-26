@@ -18,36 +18,43 @@ interface ParsedClass {
   line: number;
 }
 
+// #659 — these patterns run synchronously on untrusted repository files, so
+// each must stay linear. Rules: line-leading whitespace is `[ \t]*` (never
+// `\s*`, which crosses newlines and overlaps neighbouring quantifiers);
+// adjacent alternatives start on disjoint characters; parameter lists and Rust
+// array types are balanced to a fixed depth so an unclosed `(` or `[` stops the
+// scan instead of running to end of file; an unclosed block comment ends at
+// end of input. The timing tests in code-query.test.ts pin this.
 const EXT_PATTERNS: Record<string, { class: RegExp; method: RegExp; comment: RegExp }> = {
   '.ts': {
-    class: /^\s*(export\s+)?(abstract\s+)?(class|interface)\s+(\w+)/m,
-    method: /^\s*(public|private|protected|static|\s)*(async\s+)?(\w+)\s*\(([^)]*)\)\s*:\s*([^{=;\n]+)/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    class: /^[ \t]*(export[ \t]+)?(abstract[ \t]+)?(class|interface)\s+(\w+)/m,
+    method: /^[ \t]*((?:(?:public|private|protected|static)[ \t]+)*)(async[ \t]+)?(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*:[ \t]*([^{=;\s][^{=;\n]*)/gm,
+    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
   },
   '.js': {
-    class: /^\s*(export\s+)?(class)\s+(\w+)/m,
-    method: /^\s*(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    class: /^[ \t]*(export[ \t]+)?(class)\s+(\w+)/m,
+    method: /^[ \t]*(async[ \t]+)?(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*\{/gm,
+    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
   },
   '.java': {
-    class: /^\s*(public|private|protected)?\s*(abstract\s+)?(class|interface)\s+(\w+)/m,
-    method: /^\s*(public|private|protected)?\s*(static\s+)?(\w+(?:<[^>]+>)?)\s+(\w+)\s*\(([^)]*)\)/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    class: /^[ \t]*(?:(public|private|protected)[ \t]+)?(abstract[ \t]+)?(class|interface)\s+(\w+)/m,
+    method: /^[ \t]*(?:(public|private|protected)[ \t]+)?(static[ \t]+)?(\w+(?:<[^>\n]+>)?)[ \t]+(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/gm,
+    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
   },
   '.py': {
-    class: /^\s*(class)\s+(\w+)/m,
-    method: /^\s*(async\s+)?(def)\s+(\w+)\s*\(([^)]*)\)/gm,
+    class: /^[ \t]*(class)\s+(\w+)/m,
+    method: /^[ \t]*(async[ \t]+)?(def)[ \t]+(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/gm,
     comment: /#.*/g,
   },
   '.go': {
-    class: /^\s*type\s+(\w+)\s+(struct|interface)\s*\{/m,
-    method: /^\s*func\s+(\(\w+\s+\*?\w+\)\s+)?(\w+)\s*\(([^)]*)\)\s*(\(?[^{]+)?/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    class: /^[ \t]*type[ \t]+(\w+)[ \t]+(struct|interface)[ \t]*\{/m,
+    method: /^[ \t]*func[ \t]+(\(\w+[ \t]+\*?\w+\)[ \t]+)?(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(\(?[^{]+)?/gm,
+    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
   },
   '.rs': {
-    class: /^\s*(pub\s+)?(trait|struct|impl)\s+(\w+)/m,
-    method: /^\s*(pub\s+|fn\s+)?(fn)\s+(\w+)\s*\(([^)]*)\)\s*(->\s*(?:\[[^\]\n]*\]|[^{;\n[])+)?/gm,
-    comment: /\/\/.*|\/\/!.*|\/\*[\s\S]*?\*\//g,
+    class: /^[ \t]*(pub[ \t]+)?(trait|struct|impl)\s+(\w+)/m,
+    method: /^[ \t]*(pub[ \t]+|fn[ \t]+)?(fn)[ \t]+(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(->\s*(?:\[(?:[^\[\]\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])*\]|[^{;\n[])+)?/gm,
+    comment: /\/\/.*|\/\/!.*|\/\*[\s\S]*?(?:\*\/|$)/g,
   },
 };
 

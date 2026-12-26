@@ -269,6 +269,118 @@ describe('code_query — analysis output', () => {
   });
 });
 
+describe('code_query — signature edge cases', () => {
+  test('Rust array return types keep nested brackets and stop at the body', async () => {
+    const src = [
+      'impl Grid {',
+      '    fn cells(&self) -> [[u8; 4]; 2] {',
+      '        [[0; 4]; 2]',
+      '    }',
+      '    fn row(&self) -> [u8; 4] { [0; 4] }',
+      '    fn cube(&self) -> [[[u8; 2]; 2]; 2];',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'grid.rs' });
+    // A ';' inside nested brackets is part of the type, not its end.
+    assert.match(out, /• private cells\(&self\): \[\[u8; 4\]; 2\]\n/);
+    // A one-line body is not part of the return type: the bracket scan stops
+    // at the matching ']', not at the last ']' on the line.
+    assert.match(out, /• private row\(&self\): \[u8; 4\]\n/);
+    assert.match(out, /• private cube\(&self\): \[\[\[u8; 2\]; 2\]; 2\]$/);
+  });
+
+  test('an unclosed Rust bracket does not swallow the following members', async () => {
+    const src = [
+      'trait Broken {',
+      '    fn bad(&self) -> [u8;',
+      '    fn next(&self) -> u8;',
+      '    fn arr(&self) -> [u8; 2];',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'broken.rs' });
+    assert.match(out, /• private next\(&self\): u8\n/);
+    assert.match(out, /• private arr\(&self\): \[u8; 2\]$/);
+  });
+
+  test('an unclosed block comment hides the rest of the file', async () => {
+    mocks.readFile.mockResolvedValue(['class Live {}', '/* never closed', 'class Ghost {}'].join('\n'));
+    const out = await exec({ path: 'open.ts' });
+    assert.match(out, /📦 Live \(line 1\)/);
+    assert.ok(!out.includes('Ghost'));
+  });
+
+  test('parameter lists keep nested parentheses whole', async () => {
+    mocks.readFile.mockResolvedValue(
+      ['class Jobs {', '  run(cb: () => void, n = max(a, (b))): void {}', '}'].join('\n'),
+    );
+    const ts = await exec({ path: 'jobs.ts' });
+    // The params scan balances parens two levels deep (#659 keeps it linear).
+    assert.match(ts, /• public run\(cb: \(\) => void, n = max\(a, \(b\)\)\): void$/);
+
+    mocks.readFile.mockResolvedValue(['class Jobs:', '    def run(self, at=now()):', '        pass'].join('\n'));
+    const py = await exec({ path: 'jobs.py' });
+    assert.match(py, /• public run\(self, at=now\(\)\)$/);
+  });
+
+  test('TypeScript control flow and un-annotated methods are not reported as methods', async () => {
+    const src = [
+      'class Flow {',
+      '  greet(name) {',
+      '    if (name) return name;',
+      '    if (name) {',
+      '      while (name) count++;',
+      '    }',
+      '  }',
+      '  typed(): number { return 1; }',
+      '}',
+    ].join('\n');
+    mocks.readFile.mockResolvedValue(src);
+
+    const out = await exec({ path: 'flow.ts' });
+    assert.match(out, /• public typed\(\): number$/);
+    assert.ok(!/• \w+ (if|while|greet)\(/.test(out), out);
+  });
+});
+
+// #659 — code_query runs synchronously in the agent process on untrusted repo
+// files. Every pattern must stay linear on long whitespace runs; the old
+// `^\s*(…|\s)*` .ts prefix took tens of seconds on 100 KB of blank lines.
+describe('code_query — adversarial input stays linear (#659)', () => {
+  const SIZE = 100_000;
+  const fill = (unit: string) => unit.repeat(Math.ceil(SIZE / unit.length));
+  // Per-language openers whose parameter list (or type) is never closed.
+  const opener: Record<string, string> = {
+    '.ts': 'a(\n', '.js': 'a(\n', '.java': 'int a(\n', '.py': 'def a(\n', '.go': 'func a(\n', '.rs': 'fn a(\n',
+  };
+  for (const ext of ['.ts', '.js', '.java', '.py', '.go', '.rs']) {
+    const inputs: Record<string, string> = {
+      spaces: fill(' '),
+      'blank lines': fill('\n'),
+      'mixed whitespace': fill(' \t\n'),
+      'CRLF blank lines': fill('\r\n'),
+      'unclosed block comments': fill('/*a'),
+      'unclosed parameter lists': fill(opener[ext]),
+      'unclosed nested parens': fill(`${opener[ext].trimEnd()}(`),
+      'unclosed generics': fill('public List<'),
+      'unclosed array return types': fill('fn f() -> [['),
+      'modifier runs': fill('public static '),
+    };
+    for (const [label, body] of Object.entries(inputs)) {
+      test(`${ext}: 100 KB of ${label} is analyzed in under 1 s`, async () => {
+        mocks.readFile.mockResolvedValue(body);
+        const start = performance.now();
+        await analyzeCode(`adversarial${ext}`);
+        const elapsed = performance.now() - start;
+        assert.ok(elapsed < 1000, `${ext} ${label}: ${elapsed.toFixed(0)} ms`);
+      });
+    }
+  }
+});
+
 describe('code_query — argument and error contract', () => {
   test('an unsupported extension returns the documented message without reading the file', async () => {
     const out = await exec({ path: 'README.md' });
