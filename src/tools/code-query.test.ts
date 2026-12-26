@@ -341,6 +341,49 @@ describe('code_query — signature edge cases', () => {
     assert.match(go, /🧱 B \(line 7\)/);
   });
 
+  test('a /* or // inside a string before a real comment does not hide code', async () => {
+    mocks.readFile.mockResolvedValue(
+      [
+        "const g = 'src/*';",
+        'class A {',
+        '  foo(): string {',
+        "    return 'x';",
+        '  }',
+        '}',
+        '/** doc */',
+        'class B {',
+        '  bar(): number {',
+        '    return 1;',
+        '  }',
+        '}',
+        "const u = 'http://x'; /* start",
+        'class Ghost {}',
+        '*/',
+      ].join('\n'),
+    );
+    const out = await exec({ path: 'strings.ts' });
+    assert.match(out, /📦 A \(line 2\)\n {4}• public foo\(\): string\n/);
+    assert.match(out, /📦 B \(line 8\)\n {4}• public bar\(\): number/);
+    // The `//` inside the URL is not a line comment, so the real block comment
+    // after it is still stripped.
+    assert.ok(!out.includes('Ghost'), out);
+  });
+
+  test('parentheses inside quoted parameter defaults do not end the list', async () => {
+    mocks.readFile.mockResolvedValue(['class Splitter:', '    def split(self, marker="(", end=\')\'):', '        pass'].join('\n'));
+    const py = await exec({ path: 'split.py' });
+    assert.match(py, /• public split\(self, marker="\(", end='\)'\)$/);
+
+    mocks.readFile.mockResolvedValue(['class Splitter {', '  split(marker = "(", esc = "\\"("): string { return marker; }', '}'].join('\n'));
+    const ts = await exec({ path: 'split.ts' });
+    assert.match(ts, /• public split\(marker = "\(", esc = "\\"\("\): string$/);
+
+    // A lone quote (a Rust lifetime) is a plain character, not a literal.
+    mocks.readFile.mockResolvedValue(['impl Holder {', "    fn first(&self, s: &'a str) -> &'a str {", '        s', '    }', '}'].join('\n'));
+    const rs = await exec({ path: 'holder.rs' });
+    assert.match(rs, /• private first\(&self, s: &'a str\): &'a str$/);
+  });
+
   test('a TypeScript return type must start on a non-space character', async () => {
     mocks.readFile.mockResolvedValue(
       ['class Dto {', '  toJSON(): { id: string } {', '    return { id: "1" };', '  }', '  id(): string { return "1"; }', '}'].join('\n'),
@@ -403,6 +446,14 @@ describe('code_query — adversarial input stays linear (#659)', () => {
       'mixed whitespace': fill(' \t\n'),
       'CRLF blank lines': fill('\r\n'),
       'glued modifiers': fill('public'),
+      'quote runs': fill(`"'\``),
+      'lone quotes per line': fill(`a"b'\n`),
+      'escaped quote runs': fill('"\\'),
+      'escaped single-quote runs': fill("'\\"),
+      'escaped backtick runs': fill('`\\'),
+      'escaped quotes in unclosed parameter lists': fill(`${opener[ext].trimEnd()}"\\'\\`),
+      'quoted parens in unclosed parameter lists': fill(`${opener[ext].trimEnd()}"(" `),
+      'lone quotes in unclosed parameter lists': fill(`${opener[ext].trimEnd()}'a `),
       'glued modifier mix': fill('publicstaticasync'),
       'unclosed block comments': fill('/*a'),
       'unclosed block comments after a closed one': `/* x */${fill('/*a')}`,
