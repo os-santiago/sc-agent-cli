@@ -19,7 +19,7 @@
 //   * never fatal: an unusable descriptor is reported once on stderr and
 //     telemetry is skipped — the run and its exit code are unaffected.
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, statSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES, classifyError } from './exit-codes.js';
@@ -679,6 +679,152 @@ export function linuxCloseOnExec(fd: number, fdinfoDir = linuxFdinfoDir): boolea
   }
 }
 
+/** This process's ids under /proc: its pid and every thread id (Linux). */
+function ownProcIds(): Set<string> {
+  const ids = new Set([String(process.pid)]);
+  try {
+    for (const tid of readdirSync('/proc/self/task')) ids.add(tid);
+  } catch { /* no procfs: only the pid */ }
+  return ids;
+}
+
+/** Whether a canonical directory is this process's fd directory. */
+function isOwnFdDir(dir: string): boolean {
+  if (isDarwinFdesc(dir)) return true;
+  const m = /^\/proc\/(\d+)(?:\/task\/(\d+))?\/fd$/.exec(dir);
+  if (!m) return false;
+  const ids = ownProcIds();
+  return ids.has(m[1]!) && (m[2] === undefined || ids.has(m[2]));
+}
+
+/**
+ * Whether a directory entry name selects descriptor `fd`. Linux procfs
+ * rejects leading zeros (`/proc/self/fd/04` is ENOENT); macOS fdesc
+ * (`/dev/fd`) parses any run of digits, so `/dev/fd/04` is fd 4 there.
+ */
+function namesFdNumber(name: string, fd: number, dir: string): boolean {
+  if (name === String(fd)) return true;
+  return isDarwinFdesc(dir) && /^\d+$/.test(name) && Number(name) === fd;
+}
+
+/**
+ * macOS fdesc (`/dev/fd`). realpath.native normally returns the canonical
+ * case; compare without case anyway, as the root volume usually ignores it.
+ */
+function isDarwinFdesc(dir: string): boolean {
+  return process.platform === 'darwin' && dir.toLowerCase() === '/dev/fd';
+}
+
+/**
+ * Whether `path` names descriptor `fd` of this process (#654), the way the
+ * kernel would resolve it: `/dev/fd/<fd>`, `/proc/self/fd/<fd>`,
+ * `/proc/<own pid or thread id>[/task/<tid>]/fd/<fd>`, through any
+ * symlinks and `..` (resolved after each symlink, as the kernel does), and
+ * through a chain of symlinks whose target names one. Relative paths are
+ * taken from `cwd`.
+ *
+ * Only the last component is compared lexically: once scc has closed the
+ * telemetry number, `/proc/self/fd/<fd>` no longer exists (or is a different
+ * descriptor), so resolving the full path would miss exactly the case it
+ * guards. The directory part is resolved with the native realpath, which
+ * applies `..` after each symlink and returns the canonical case on
+ * case-insensitive volumes. Linux rejects leading zeros in fd names, so
+ * `/dev/fd/04` is not fd 4 there; macOS accepts them (see namesFdNumber).
+ * On Windows there is no such path.
+ *
+ * The verdict holds at check time. A symlink swapped in afterwards by a
+ * same-user writer is not covered (the descriptor is not a security
+ * boundary; see the trust model in docs/non-interactive-mode.md).
+ */
+export function pathNamesDescriptor(path: string, fd: number, cwd: string = process.cwd()): boolean {
+  if (process.platform === 'win32') return false;
+  // Absolute, but NOT normalized: `..` must be applied after symlinks.
+  let raw = path.startsWith('/') ? path : `${cwd}/${path}`;
+  // Bounded like the kernel's own symlink limit.
+  for (let hop = 0; hop < 40; hop++) {
+    // A trailing slash demands a directory, so the open fails (ENOTDIR) and
+    // nothing reaches the descriptor.
+    if (raw.endsWith('/')) return false;
+    const slash = raw.lastIndexOf('/');
+    const last = raw.slice(slash + 1);
+    const rawDir = raw.slice(0, slash) || '/';
+    if (last === '.' || last === '..') return false; // a directory, not a descriptor entry
+    let dir: string;
+    try {
+      dir = realpathSync.native(rawDir);
+    } catch {
+      return false; // no such directory: the open fails too
+    }
+    if (namesFdNumber(last, fd, dir) && isOwnFdDir(dir)) return true;
+    const full = dir === '/' ? `/${last}` : `${dir}/${last}`;
+    let target: string;
+    try {
+      if (!lstatSync(full).isSymbolicLink()) return false;
+      target = readlinkSync(full);
+    } catch {
+      return false;
+    }
+    // A relative target is taken from the directory that really holds the link.
+    raw = target.startsWith('/') ? target : `${dir === '/' ? '' : dir}/${target}`;
+  }
+  return false;
+}
+
+/**
+ * The kind of value option `arg` ends with, as commander parses it. A short
+ * group such as `-qm` is `-q` plus `-m`; when a value-taking letter is last,
+ * it consumes the next token, and when letters follow it they are its value.
+ */
+function consumingOptionKind(
+  arg: string,
+  valueOptions: ReadonlyMap<string, 'required' | 'optional'>,
+): 'required' | 'optional' | undefined {
+  if (!/^-[^-]/.test(arg)) return valueOptions.get(arg);
+  for (let i = 1; i < arg.length; i++) {
+    const kind = valueOptions.get(`-${arg[i]}`);
+    if (kind === undefined) continue;
+    return i === arg.length - 1 ? kind : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Drop refused artifact options from an argv that is handed on, such as the
+ * inner `chat` invocation of a devcontainer run (#654). Every occurrence of
+ * a refused flag is removed, in both `--flag value` and `--flag=value`
+ * forms, so a repeated option cannot leave an earlier value behind: the
+ * outer run kept none, and neither does the inner one. Tokens other options
+ * consume as their value, and everything after `--`, are kept.
+ */
+export function argvWithoutRefusedArtifacts(
+  argv: readonly string[],
+  refusedFlags: readonly string[],
+  valueOptions: ReadonlyMap<string, 'required' | 'optional'> = new Map(),
+): string[] {
+  if (refusedFlags.length === 0) return argv.slice();
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    const next = argv[i + 1];
+    if (refusedFlags.includes(arg)) {
+      if (next !== undefined) i++;
+      continue;
+    }
+    if (refusedFlags.some((flag) => arg.startsWith(`${flag}=`))) continue;
+    out.push(arg);
+    const kind = consumingOptionKind(arg, valueOptions);
+    if (next !== undefined && (kind === 'required' || (kind === 'optional' && !next.startsWith('-')))) {
+      out.push(next);
+      i++;
+    }
+  }
+  return out;
+}
+
 /** Targets of every descriptor this process holds, from /proc/self/fd (Linux), or null. */
 function linuxDescriptorTargets(): Map<number, string> | null {
   try {
@@ -936,9 +1082,11 @@ export class TelemetrySink {
         this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) ${result.skip}; telemetry skipped`);
       }
       if (result.fd !== null && result.fd === this.fd && process.platform === 'linux' && linuxCloseOnExec(result.fd) === false) {
-        // A socket or character device kept at its inherited number. Node
-        // cannot mark it close-on-exec, so spawned children inherit it.
-        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is inheritable by tool children; pass a pipe or file, or a number below 16`);
+        // A descriptor kept at its inherited number: a socket, a character
+        // device or a read-only file (which is never reopened, so the write
+        // fails and is reported). Node cannot mark it close-on-exec, so
+        // spawned children inherit it.
+        this.stderr(`scc: telemetry descriptor ${this.fd} (${this.label}) is inheritable by tool children (it keeps its number: a socket, character device or read-only file); pass a write-only pipe or a writable file, or a number below 16`);
       }
       this.fd = result.fd;
     }
@@ -1014,7 +1162,47 @@ export class TelemetrySink {
   }
 }
 
+/**
+ * Vet an artifact path (`--summary-file`, `--output-file`, `--audit-log`)
+ * against the telemetry number `fd` (#654). A path naming it
+ * (`/dev/fd/<n>`, `/proc/self/fd/<n>`, ...) is refused with a stderr note and
+ * undefined is returned, so nothing is written there. Any other path is
+ * returned unchanged. This holds whatever became of the descriptor:
+ * - privatized: the number is closed at startup and can be reused for one of
+ *   scc's own descriptors;
+ * - kept: the artifact would interleave with the line;
+ * - refused (for example the config file): it is left open, and the artifact
+ *   would overwrite or append to it;
+ * - not open: a later scc-internal descriptor can take the number.
+ */
+export function vetArtifactPathForFd(
+  fd: number | null,
+  label: string,
+  stderr: (line: string) => void,
+  flag: string,
+  path: string | undefined,
+  cwd: string = process.cwd(),
+): string | undefined {
+  if (path === undefined || path === '' || fd === null) return path;
+  // The writers open `resolve(path)` (the manifest writer and AuditLogger),
+  // which drops a trailing slash and folds `..` lexically, so check that
+  // spelling as well as the one the user gave.
+  if (!pathNamesDescriptor(path, fd, cwd) && !pathNamesDescriptor(resolve(cwd, path), fd, cwd)) return path;
+  stderr(`scc: ${flag} ${path} names the telemetry descriptor ${fd} (${label}); refused, nothing is written there`);
+  return undefined;
+}
+
 let activeSink: TelemetrySink | null = null;
+let requestedTelemetry: { fd: number; label: string; stderr: (line: string) => void } | null = null;
+
+/**
+ * Vet an artifact path against the telemetry number requested at install
+ * time (#654), even when the sink was disabled. See vetArtifactPathForFd.
+ */
+export function vetTelemetryArtifactPath(flag: string, path: string | undefined, cwd: string = process.cwd()): string | undefined {
+  if (!requestedTelemetry) return path;
+  return vetArtifactPathForFd(requestedTelemetry.fd, requestedTelemetry.label, requestedTelemetry.stderr, flag, path, cwd);
+}
 
 /** The process-wide sink installed by the CLI, if any. */
 export function getTelemetrySink(): TelemetrySink | null {
@@ -1041,6 +1229,7 @@ export function installTelemetrySink(
     return null;
   }
   if (parsed.fd === null) return null;
+  requestedTelemetry = { fd: parsed.fd, label: source, stderr };
   const sink = new TelemetrySink({ ...options, stderr, fd: parsed.fd, source });
   if (!sink.enabled) return null;
   activeSink = sink;
@@ -1066,4 +1255,5 @@ export function installTelemetrySink(
 /** Test hook: forget the process-wide sink. */
 export function resetTelemetrySinkForTests(): void {
   activeSink = null;
+  requestedTelemetry = null;
 }
