@@ -421,7 +421,12 @@ test.fails('collectStderrViolations detects a localized read-only denial (#658)'
     const found = rt.collectStderrViolations(
       "touch: no se puede efectuar `touch' sobre '/etc/x': Sistema de ficheros de sólo lectura\n",
     );
-    assert.deepEqual(found, [{ rule: 'fs', target: '/etc/x' }]);
+    // Assert the rule only: coreutils' localized quoting (`touch') also
+    // misleads extractTarget, and the tripwire must flip on detection alone.
+    assert.deepEqual(
+      found.map((v) => v.rule),
+      ['fs'],
+    );
   } finally {
     rt.dispose();
   }
