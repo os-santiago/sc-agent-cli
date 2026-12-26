@@ -35,7 +35,7 @@ interface ParsedClass {
 // the `m` flag so `$` is end of line.
 const DQ = String.raw`"(?:[^"\\\n]|\\.|\\$)*(?:"|$)`;
 const SQ = String.raw`'(?:[^'\\\n]|\\.|\\$)*(?:'|$)`;
-const BQ = String.raw`\x60(?:[^\x60\\]|\\[\s\S]|\\(?![\s\S]))*(?:\x60|(?![\s\S]))`;
+const BQ = '`(?:[^`\\\\]|\\\\[\\s\\S]|\\\\(?![\\s\\S]))*(?:`|(?![\\s\\S]))';
 
 // Parameter lists balance parens two levels deep. Only TS/JS/Python have
 // default values, so only they treat quoted literals as units (a "(" default
