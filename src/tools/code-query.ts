@@ -23,23 +23,36 @@ interface ParsedClass {
 // `\s*`, which crosses newlines and overlaps neighbouring quantifiers);
 // adjacent alternatives start on disjoint characters; parameter lists and Rust
 // array types are balanced to a fixed depth so an unclosed `(` or `[` stops the
-// scan instead of running to end of file; an unclosed block comment ends at
-// end of input. The timing tests in code-query.test.ts pin this.
-const EXT_PATTERNS: Record<string, { class: RegExp; method: RegExp; comment: RegExp }> = {
+// scan instead of running to end of file; block comments are only searched up
+// to the last `*/` (see removeComments). The timing tests in
+// code-query.test.ts pin this.
+interface LangPatterns {
+  class: RegExp;
+  method: RegExp;
+  /** Line and block comments, applied where every `/*` has a later `*\/`. */
+  comment: RegExp;
+  /** Line comments only — for the text after the last `*\/` (block-comment languages). */
+  lineComment?: RegExp;
+}
+
+const EXT_PATTERNS: Record<string, LangPatterns> = {
   '.ts': {
     class: /^[ \t]*(export[ \t]+)?(abstract[ \t]+)?(class|interface)\s+(\w+)/m,
     method: /^[ \t]*((?:(?:public|private|protected|static)[ \t]+)*)(async[ \t]+)?(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*:[ \t]*([^{=;\s][^{=;\n]*)/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
+    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    lineComment: /\/\/.*/g,
   },
   '.js': {
     class: /^[ \t]*(export[ \t]+)?(class)\s+(\w+)/m,
     method: /^[ \t]*(async[ \t]+)?(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*\{/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
+    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    lineComment: /\/\/.*/g,
   },
   '.java': {
     class: /^[ \t]*(?:(public|private|protected)[ \t]+)?(abstract[ \t]+)?(class|interface)\s+(\w+)/m,
     method: /^[ \t]*(?:(public|private|protected)[ \t]+)?(static[ \t]+)?(\w+(?:<[^>\n]+>)?)[ \t]+(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
+    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    lineComment: /\/\/.*/g,
   },
   '.py': {
     class: /^[ \t]*(class)\s+(\w+)/m,
@@ -49,19 +62,30 @@ const EXT_PATTERNS: Record<string, { class: RegExp; method: RegExp; comment: Reg
   '.go': {
     class: /^[ \t]*type[ \t]+(\w+)[ \t]+(struct|interface)[ \t]*\{/m,
     method: /^[ \t]*func[ \t]+(\(\w+[ \t]+\*?\w+\)[ \t]+)?(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(\(?[^{]+)?/gm,
-    comment: /\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g,
+    comment: /\/\/.*|\/\*[\s\S]*?\*\//g,
+    lineComment: /\/\/.*/g,
   },
   '.rs': {
     class: /^[ \t]*(pub[ \t]+)?(trait|struct|impl)\s+(\w+)/m,
-    method: /^[ \t]*(pub[ \t]+|fn[ \t]+)?(fn)[ \t]+(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(->\s*(?:\[(?:[^\[\]\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])*\]|[^{;\n[])+)?/gm,
-    comment: /\/\/.*|\/\/!.*|\/\*[\s\S]*?(?:\*\/|$)/g,
+    method: /^[ \t]*(pub[ \t]+|fn[ \t]+)?(fn)[ \t]+(\w+)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(->\s*(?:\[(?:[^\[\]\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])*\]|[^{;\n[])*)?/gm,
+    comment: /\/\/.*|\/\/!.*|\/\*[\s\S]*?\*\//g,
+    lineComment: /\/\/.*/g,
   },
 };
 
 function removeComments(code: string, lang: string): string {
   const ext = EXT_PATTERNS[lang];
   if (!ext) return code;
-  return code.replace(ext.comment, (m) => m.replace(/[^\n]/g, ' '));
+  const blank = (m: string) => m.replace(/[^\n]/g, ' ');
+  if (!ext.lineComment) return code.replace(ext.comment, blank);
+  // #659 — a lazy `/\*[\s\S]*?\*\/` rescans to end of input for every `/*`
+  // that has no closing `*\/` (quadratic). Only the text up to the last `*\/`
+  // can hold a closed block comment, so run the block-aware pattern there and
+  // line comments alone on the rest: a `/*` after the last `*\/` (often inside
+  // a string such as 'src/*') stays code, matching the unbounded behaviour.
+  const end = code.lastIndexOf('*/') + 2;
+  if (end < 2) return code.replace(ext.lineComment, blank);
+  return code.slice(0, end).replace(ext.comment, blank) + code.slice(end).replace(ext.lineComment, blank);
 }
 
 function matchLine(clean: string, match: RegExpExecArray): number {
@@ -132,7 +156,10 @@ function parseMethods(code: string, lang: string): ParsedMethod[] {
       // signature-only member (interface/trait decl without a body) cannot
       // swallow the members that follow it. The .rs group still accepts a ';'
       // inside an array type such as [u8; 4].
-      const returnType = match[5]?.trim().replace(/^->\s*/, '') || '()';
+      // No arrow means unit. An arrow whose type the pattern cannot parse (an
+      // array nested deeper than it balances) is reported without a type
+      // rather than misstated as `()`.
+      const returnType = match[5] === undefined ? '()' : match[5].trim().replace(/^->\s*/, '') || 'any';
       const visibility = originalLine.trim().startsWith('pub') ? 'pub' : 'private';
       if (name && name !== 'new') {
         methods.push({ name, params, returnType, visibility, line });

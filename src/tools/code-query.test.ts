@@ -291,6 +291,15 @@ describe('code_query — signature edge cases', () => {
     assert.match(out, /• private cube\(&self\): \[\[\[u8; 2\]; 2\]; 2\]$/);
   });
 
+  test('a Rust array nested deeper than the pattern balances is not misreported as unit', async () => {
+    mocks.readFile.mockResolvedValue(
+      ['trait Deep {', '    fn deep(&self) -> [[[[u8; 1]; 1]; 1]; 1];', '    fn unit(&self);', '}'].join('\n'),
+    );
+    const out = await exec({ path: 'deep.rs' });
+    assert.match(out, /• private deep\(&self\)\n/);
+    assert.match(out, /• private unit\(&self\): \(\)$/);
+  });
+
   test('an unclosed Rust bracket does not swallow the following members', async () => {
     const src = [
       'trait Broken {',
@@ -306,11 +315,42 @@ describe('code_query — signature edge cases', () => {
     assert.match(out, /• private arr\(&self\): \[u8; 2\]$/);
   });
 
-  test('an unclosed block comment hides the rest of the file', async () => {
-    mocks.readFile.mockResolvedValue(['class Live {}', '/* never closed', 'class Ghost {}'].join('\n'));
-    const out = await exec({ path: 'open.ts' });
-    assert.match(out, /📦 Live \(line 1\)/);
-    assert.ok(!out.includes('Ghost'));
+  test('a /* inside a string does not hide the code after it', async () => {
+    mocks.readFile.mockResolvedValue(
+      [
+        '/* class Ghost {} */',
+        "const glob = 'src/*';",
+        "const api = '/api/*';",
+        "const accept = '*/*';",
+        'class First {}',
+        'class Second {}',
+      ].join('\n'),
+    );
+    const ts = await exec({ path: 'globs.ts' });
+    // A closed block comment is still stripped...
+    assert.ok(!ts.includes('Ghost'));
+    // ...but an opener after the last `*/` is code, as on main.
+    assert.match(ts, /📦 First \(line 5\)/);
+    assert.match(ts, /📦 Second \(line 6\)/);
+
+    mocks.readFile.mockResolvedValue(
+      ['package main', '', 'var g = "a/*"', '', 'type A struct {', '}', 'type B struct {', '}'].join('\n'),
+    );
+    const go = await exec({ path: 'globs.go' });
+    assert.match(go, /🧱 A \(line 5\)/);
+    assert.match(go, /🧱 B \(line 7\)/);
+  });
+
+  test('a TypeScript return type must start on a non-space character', async () => {
+    mocks.readFile.mockResolvedValue(
+      ['class Dto {', '  toJSON(): { id: string } {', '    return { id: "1" };', '  }', '  id(): string { return "1"; }', '}'].join('\n'),
+    );
+    const out = await exec({ path: 'dto.ts' });
+    // The capture must not start on the blank before `{` and report an
+    // untyped `toJSON()`; the anchored first character keeps it disjoint from
+    // the `[ \t]*` before it (#659).
+    assert.ok(!out.includes('toJSON'), out);
+    assert.match(out, /• public id\(\): string$/);
   });
 
   test('parameter lists keep nested parentheses whole', async () => {
@@ -362,7 +402,10 @@ describe('code_query — adversarial input stays linear (#659)', () => {
       'blank lines': fill('\n'),
       'mixed whitespace': fill(' \t\n'),
       'CRLF blank lines': fill('\r\n'),
+      'glued modifiers': fill('public'),
+      'glued modifier mix': fill('publicstaticasync'),
       'unclosed block comments': fill('/*a'),
+      'unclosed block comments after a closed one': `/* x */${fill('/*a')}`,
       'unclosed parameter lists': fill(opener[ext]),
       'unclosed nested parens': fill(`${opener[ext].trimEnd()}(`),
       'unclosed generics': fill('public List<'),
