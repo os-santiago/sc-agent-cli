@@ -381,6 +381,9 @@ describe.skipIf(!hasBwrap())('run_shell inside a real bwrap sandbox', () => {
     const { ctx, rt } = sandboxedCtx();
     try {
       await assert.rejects(
+        // Relies on the harness LC_ALL=C pin (vitest.config.ts, #574). Do not
+        // add a per-command locale override here: production detection is
+        // still English-only (#658) and that must stay visible.
         exec({ command: 'touch /etc/sc-agent-probe-marker' }, ctx),
         (err: unknown) => {
           assert.ok(err instanceof Error);
