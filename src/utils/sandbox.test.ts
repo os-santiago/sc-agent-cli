@@ -407,6 +407,31 @@ test('collectStderrViolations maps stderr signatures to structured violations', 
   rt.dispose();
 });
 
+// #658 — known bug, kept visible despite the harness LC_ALL=C pin (#574):
+// detection matches English errno text only, so a sandboxed child running in a
+// non-English locale escapes violation reporting. `test.fails` passes while
+// the bug exists and turns red once it is fixed — then make it a plain test.
+test.fails('collectStderrViolations detects a localized read-only denial (#658)', () => {
+  const rt = new SandboxRuntime({
+    config: config({ enabled: true }),
+    workspaceRoot: tmpWorkspace(),
+    detectBackend: () => bwrapBackend,
+  });
+  try {
+    const found = rt.collectStderrViolations(
+      "touch: no se puede efectuar `touch' sobre '/etc/x': Sistema de ficheros de sólo lectura\n",
+    );
+    // Assert the rule only: coreutils' localized quoting (`touch') also
+    // misleads extractTarget, and the tripwire must flip on detection alone.
+    assert.deepEqual(
+      found.map((v) => v.rule),
+      ['fs'],
+    );
+  } finally {
+    rt.dispose();
+  }
+});
+
 test('collectStderrViolations is a no-op when disabled', () => {
   const rt = new SandboxRuntime({ config: config(), workspaceRoot: tmpWorkspace() });
   assert.deepEqual(rt.collectStderrViolations('Read-only file system'), []);
