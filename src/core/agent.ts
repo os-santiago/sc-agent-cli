@@ -414,7 +414,11 @@ export class Agent {
         appendFileSecureSync(resolvePath(this.options.auditLog), '');
       } catch { /* the logger reports its own failures */ }
     }
-    const explorationSince = Date.now();
+    // Date.now() is floored to the millisecond while file times keep the
+    // fraction: start the window at the next millisecond so files created
+    // just before (the audit log above) never compare as later. The first
+    // check comes after a model call, far later than 1 ms.
+    const explorationSince = Date.now() + 1;
     const explorationBaseline = explorationArmed
       ? getWorkspaceFingerprint(this.options.workspaceRoot, explorationExclude) : null;
     // Directories holding ignored entries at the start: their mtime records
