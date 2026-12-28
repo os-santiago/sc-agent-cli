@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import chalk from 'chalk';
 import type { Message, StreamDelta, AgentCallbacks, ToolCall } from './types.js';
 import { OpenAICompatibleProvider } from './provider.js';
+import { resolve as resolvePath } from 'node:path';
 import { resolveFailoverChain } from './failover.js';
 import type { CandidateAttempt } from './failover.js';
 import { PhaseTracker, READ_ONLY_PHASE_DENIED_TOOLS, countReviewerVerdictMarkers } from './roles.js';
@@ -23,6 +24,7 @@ import { resolveThrottleConfig } from '../utils/throttle.js';
 import {
   getWorkspaceGitState,
   getWorkspaceFingerprint,
+  ignoredChangedSince,
   hasWorktreeChanges,
   expectsWorkspaceMutation,
 } from '../utils/mutation-detector.js';
@@ -72,6 +74,7 @@ import {
   explorationGrace,
   buildExplorationSteer,
   ExplorationBudgetError,
+  requestsReadOnly,
 } from './agent/guards.js';
 import { maybeAutoSaveCheckpoint } from './agent/checkpointing.js';
 import { classifyRunOutcome, summarizeRunOutcome } from './agent/run-outcome.js';
@@ -390,7 +393,9 @@ export class Agent {
     // Exploration guard (ai-sdlc#1845): steer a read-only loop once, then
     // stop it with a named reason instead of burning the step budget.
     const explorationThreshold = resolveExplorationThreshold();
-    const explorationEnabled = unattendedRun && !suppressGuards && expectsWorkspaceMutation(userMessage);
+    const explorationEnabled = unattendedRun && !suppressGuards && expectsWorkspaceMutation(userMessage) && !requestsReadOnly(userMessage);
+    // The agent's own outputs inside the worktree are not model progress.
+    const explorationExclude = this.options.auditLog ? [resolvePath(this.options.auditLog)] : [];
     let explorationTurns = 0;
     let explorationSteeredAt: number | null = null;
     let explorationDisarmed = false;
@@ -399,8 +404,9 @@ export class Agent {
     // reverted later) is progress and disarms the guard for good. Without a
     // usable fingerprint (no git, git failing) the worktree cannot be watched,
     // so the guard stays off (fail safe).
+    const explorationSince = Date.now();
     const explorationBaseline = explorationEnabled && explorationThreshold > 0
-      ? getWorkspaceFingerprint(this.options.workspaceRoot) : null;
+      ? getWorkspaceFingerprint(this.options.workspaceRoot, explorationExclude) : null;
 
     // Reset first chunk flag for new run
     this.isFirstChunk = true;
@@ -787,16 +793,23 @@ export class Agent {
         explorationTurns++;
         if (!explorationDisarmed && explorationBaseline !== null && !attemptedWorkspaceMutation(toolsUsed)) {
           // A changed or unreadable worktree disarms the guard for good.
-          const now = getWorkspaceFingerprint(this.options.workspaceRoot);
+          const now = getWorkspaceFingerprint(this.options.workspaceRoot, explorationExclude);
           if (now === null || now !== explorationBaseline) explorationDisarmed = true;
         }
-        const exploration = explorationDisarmed ? 'none' : decideExploration({
+        let exploration = explorationDisarmed ? 'none' : decideExploration({
           enabled: explorationEnabled && explorationBaseline !== null,
           threshold: explorationThreshold,
           toolsUsed,
           turns: explorationTurns,
           steeredAtTurn: explorationSteeredAt,
         });
+        // Files git ignores (dist/, build output) are not in the fingerprint;
+        // they are walked only before acting. A write there since the start,
+        // or a walk that cannot finish, disarms the guard for good.
+        if (exploration !== 'none' && ignoredChangedSince(this.options.workspaceRoot, explorationSince, explorationExclude) !== false) {
+          explorationDisarmed = true;
+          exploration = 'none';
+        }
         if (exploration !== 'none') {
           const turns = explorationTurns;
           const reads = countExplorationReads(toolsUsed);

@@ -5,7 +5,7 @@
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Agent } from './agent.js';
@@ -14,25 +14,29 @@ import { phasePolicy, resolveRole } from './roles.js';
 import { readFileTool } from '../tools/read-file.js';
 import { writeFileTool } from '../tools/write-file.js';
 import { classifyError, EXIT_CODES } from '../utils/exit-codes.js';
+import { ignoredScan, IGNORED_SCAN_LIMIT } from '../utils/mutation-detector.js';
 import type { Message } from './types.js';
 
 const directories: string[] = [];
 afterEach(() => {
+  ignoredScan.limit = IGNORED_SCAN_LIMIT;
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const p of directories.splice(0)) rmSync(p, { recursive: true, force: true });
 });
 
 /** A committed git workspace (the guard needs a worktree it can watch). */
-function workspace(git = true): string {
+function workspace(git = true, commit = true): string {
   const root = mkdtempSync(join(tmpdir(), 'exploration-'));
   directories.push(root);
   writeFileSync(join(root, 'a.ts'), 'export const a = 1;\n');
   if (git) {
     const run = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
     run('init', '-q');
-    run('-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.');
-    run('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base');
+    if (commit) {
+      run('-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.');
+      run('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base');
+    }
   }
   return root;
 }
@@ -54,6 +58,7 @@ const steers = (messages: Message[]) => messages.filter(m => m.content.includes(
 
 /** Reads for `turns` turns, applying `effect(n)` on the n-th read call, then answers `finalText`. */
 async function readLoop(a: Agent, turns: number, effect?: (readNumber: number) => void, finalText = 'No changes are required.') {
+  vi.restoreAllMocks(); // a second spy would wrap the first and recurse
   const realRead = readFileTool.execute.bind(readFileTool);
   let reads = 0;
   vi.spyOn(readFileTool, 'execute').mockImplementation(async (args, ctx) => {
@@ -108,7 +113,7 @@ test('parallel reads count as one turn: 8 reads per turn are not stopped sooner'
 
 test('the guard is off by default (SC_EXPLORATION_TURNS unset) and at 0', async () => {
   for (const value of [undefined, '0']) {
-    if (value !== undefined) vi.stubEnv('SC_EXPLORATION_TURNS', value);
+    vi.stubEnv('SC_EXPLORATION_TURNS', value); // undefined removes a developer's own setting
     const { result, calls } = await readLoop(agent(workspace()), 30);
     assert.equal(calls, 31, String(value));
     assert.equal(steers(result).length, 0, String(value));
@@ -142,7 +147,7 @@ test('a no-change verdict after the steer ends the turn normally', async () => {
 test('the guard stays off for read-only prompts, interactive runs and prose phases', async () => {
   vi.stubEnv('SC_EXPLORATION_TURNS', '6');
   const cases: Array<[string, Agent, string]> = [
-    ['read-only prompt', agent(workspace()), 'What does a.ts export?'],
+    ['read-only prompt', agent(workspace()), 'Tell me the exports of a.ts.'], // neither heuristic: no mutation intent
     ['interactive', agent(workspace(), { autoApprove: false }), 'Fix the bug in a.ts'],
   ];
   for (const [name, a, prompt] of cases) {
@@ -234,4 +239,88 @@ test('a budget exhausted by the same turn as the grace wins over the exploration
     assert.equal(calls, 8, dimension);
     vi.restoreAllMocks();
   }
+});
+
+test('an audit log inside the worktree is not progress: the loop is still steered and stopped', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  const auditLog = join(root, 'audit.jsonl'); // untracked, not ignored
+  const a = agent(root, { auditLog });
+  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => read());
+  const err = await a.run('Fix the bug in a.ts').then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof ExplorationBudgetError, String(err));
+  const guard = readFileSync(auditLog, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(e => e.type === 'guard');
+  assert.deepEqual(guard.map(e => e.action), ['steer', 'stop']);
+});
+
+test('an explicitly read-only request keeps the guard off even when it mentions a fix', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  for (const prompt of ['Explain how to fix the bug in a.ts.', 'Fix-level analysis only: find the bug in a.ts. Do not modify any files.']) {
+    const a = agent(workspace());
+    let calls = 0;
+    vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => ++calls <= 12 ? read() : { content: 'No changes are required: the bug is on line 1.' });
+    const result = await a.run(prompt);
+    assert.equal(calls, 13, prompt);
+    assert.equal(steers(result).length, 0, prompt);
+    vi.restoreAllMocks();
+  }
+});
+
+test('fail safe: a repository without a commit keeps the guard off', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const { result, calls } = await readLoop(agent(workspace(true, false)), 12);
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
+});
+
+test('a write to a file git ignores disarms the guard (before the steer, or during the grace)', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  for (const at of [3, 7]) {
+    const root = workspace();
+    writeFileSync(join(root, '.gitignore'), 'dist/\n');
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.gitignore'], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'ignore'], { cwd: root, stdio: 'ignore' });
+    mkdirSync(join(root, 'dist'));
+    writeFileSync(join(root, 'dist', 'old.js'), 'old\n');
+    const { result, calls } = await readLoop(agent(root), 12, n => { if (n === at) writeFileSync(join(root, 'dist', 'old.js'), 'new\n'); },
+      'No changes are required beyond the build output.');
+    assert.equal(calls, 13, String(at));
+    assert.equal(steers(result).length, at === 3 ? 0 : 1, String(at));
+    vi.restoreAllMocks();
+  }
+});
+
+test('a rewrite of an untracked file with a non-ASCII name disarms the guard', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  writeFileSync(join(root, 'notas-é.txt'), 'borrador\n');
+  const { result, calls } = await readLoop(agent(root), 12, n => { if (n === 3) writeFileSync(join(root, 'notas-é.txt'), 'borrador más largo\n'); },
+    'No changes are required beyond the notes already written.');
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
+});
+
+test('fail safe: a worktree that is unreadable for one turn stays disarmed after it comes back', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  const { result, calls } = await readLoop(agent(root), 12, n => {
+    if (n === 3) renameSync(join(root, '.git'), join(root, '.git-away'));
+    if (n === 4) renameSync(join(root, '.git-away'), join(root, '.git'));
+  });
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
+});
+
+test('fail safe: an ignored-path walk that cannot finish disarms the guard', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  writeFileSync(join(root, '.gitignore'), 'dist/\n');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.gitignore'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'ignore'], { cwd: root, stdio: 'ignore' });
+  mkdirSync(join(root, 'dist'));
+  for (const f of ['a.js', 'b.js', 'c.js']) writeFileSync(join(root, 'dist', f), 'old\n');
+  ignoredScan.limit = 2; // the walk gives up: unknown
+  const { result, calls } = await readLoop(agent(root), 12);
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
 });

@@ -1,6 +1,6 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -10,6 +10,8 @@ import {
   isWorkspaceMutatingToolCall,
   countMutatingToolCalls,
   getWorkspaceGitState,
+  getWorkspaceFingerprint,
+  ignoredChangedSince,
   hasWorktreeChanges,
   detectSessionMutations,
   expectsWorkspaceMutation,
@@ -384,4 +386,52 @@ test('getWorkspaceGitState and hasWorktreeChanges work on actual git repo', () =
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function committedRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'fingerprint-'));
+  const git = (...args: string[]) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root });
+  writeFileSync(join(root, 'a.ts'), 'a\n');
+  writeFileSync(join(root, '.gitignore'), 'dist/\n');
+  git('init', '-q'); git('add', '.'); git('commit', '-qm', 'base');
+  return root;
+}
+
+test('getWorkspaceFingerprint: null without a commit; excluded paths do not change it', () => {
+  const empty = mkdtempSync(join(tmpdir(), 'fingerprint-'));
+  spawnSync('git', ['init', '-q'], { cwd: empty });
+  try {
+    assert.equal(getWorkspaceFingerprint(empty), null);
+  } finally { rmSync(empty, { recursive: true, force: true }); }
+  const root = committedRepo();
+  try {
+    const audit = join(root, 'audit.jsonl');
+    writeFileSync(audit, '{}\n');
+    const base = getWorkspaceFingerprint(root, [audit]);
+    assert.ok(base);
+    writeFileSync(audit, '{}\n{}\n');
+    assert.equal(getWorkspaceFingerprint(root, [audit]), base);
+    assert.notEqual(getWorkspaceFingerprint(root), base);
+    writeFileSync(join(root, 'a.ts'), 'b\n');
+    assert.notEqual(getWorkspaceFingerprint(root, [audit]), base);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('ignoredChangedSince: sees writes, creations and removals under ignored paths; null past the limit', async () => {
+  const root = committedRepo();
+  try {
+    mkdirSync(join(root, 'dist', 'deep'), { recursive: true });
+    writeFileSync(join(root, 'dist/a.js'), 'x\n');
+    writeFileSync(join(root, 'dist/deep/b.js'), 'x\n');
+    const since = Date.now() + 20;
+    while (Date.now() < since + 10) await new Promise(r => setTimeout(r, 5));
+    assert.equal(ignoredChangedSince(root, since), false);
+    assert.equal(ignoredChangedSince(root, since, [], 2), null);
+    writeFileSync(join(root, 'dist/deep/b.js'), 'y\n'); // in-place write: the directory mtime stays
+    assert.equal(ignoredChangedSince(root, since), true);
+    assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')]), false, 'an excluded path is skipped');
+    rmSync(join(root, 'dist/a.js'));
+    assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')]), true, 'a removal moves the directory mtime');
+    assert.equal(ignoredChangedSince(join(tmpdir()), since), null, 'not a repository');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

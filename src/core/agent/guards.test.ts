@@ -34,6 +34,7 @@ import {
   decideExploration,
   buildExplorationSteer,
   ExplorationBudgetError,
+  requestsReadOnly,
 } from './guards.js';
 import { classifyError, EXIT_CODES } from '../../utils/exit-codes.js';
 import type { ToolUseRecord } from './tool-execution.js';
@@ -341,4 +342,22 @@ test('ExplorationBudgetError is a loop abort (exit 23) by declaration and by mar
   assert.equal(err.exitCode, EXIT_CODES.LOOP_ABORT);
   assert.equal(classifyError(err), EXIT_CODES.LOOP_ABORT);
   assert.equal(classifyError(new Error(err.message)), EXIT_CODES.LOOP_ABORT);
+});
+
+test('requestsReadOnly: explicit read-only requests and explanation openers, not imperative fixes', () => {
+  for (const p of [
+    'Explain how to fix the bug in a.ts.',
+    'Find the bug. Do not modify any files.',
+    "Fix plan only; don't change anything.",
+    'Review the fix without editing the code.',
+    'Audit this module in read-only mode.',
+    'Investigate the failure; no code changes.',
+    'how would you fix the parser?',
+  ]) assert.equal(requestsReadOnly(p), true, p);
+  for (const p of [
+    'Fix the bug in a.ts',
+    'Implement the retry and update the docs.',
+    'Modify the parser so it accepts tabs. Explain the change in the commit message.',
+    'Add the field; changes must keep the schema stable.',
+  ]) assert.equal(requestsReadOnly(p), false, p);
 });

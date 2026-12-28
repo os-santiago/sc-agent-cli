@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Message } from '../core/types.js';
 
 export interface WorkspaceGitState {
@@ -62,39 +62,118 @@ export function getWorkspaceGitState(workspaceRoot: string): WorkspaceGitState |
   }
 }
 
+/** Run git in the workspace; null on a spawn error or a nonzero exit. */
+function gitBytes(workspaceRoot: string, args: string[]): Buffer | null {
+  const res = spawnSync('git', args, {
+    cwd: workspaceRoot,
+    timeout: 5000,
+    // spawnSync's 1 MiB default fails on large trees (ai-sdlc#1845).
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.error || res.status !== 0 || !Buffer.isBuffer(res.stdout)) return null;
+  return res.stdout;
+}
+
+/** Repo-root-relative paths of `exclude` (absolute) that lie inside `top`. */
+function relativeInside(top: string, exclude: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const path of exclude) {
+    const rel = relative(top, resolve(path));
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) out.push(rel.split(sep).join('/'));
+  }
+  return out;
+}
+
 /**
  * Content fingerprint of the workspace (ai-sdlc#1845): a digest over HEAD,
  * the porcelain status, the tracked diff against HEAD and each untracked
  * file's size and modification time. Unlike {@link getWorkspaceGitState} it
- * changes when an already modified file is written again. Returns null when
- * the workspace is not a git repository, git fails, or the diff exceeds the
- * buffer — callers treat null as unknown, never as a change.
+ * changes when an already modified file is written again. Paths in
+ * `exclude` (absolute; the agent's own outputs such as the audit log) are
+ * left out. Returns null when the workspace is not a git repository, has no
+ * commit, git fails, or an output exceeds the buffer — callers treat null as
+ * unknown, never as "unchanged". Files ignored by git are not covered here;
+ * see {@link ignoredChangedSince}.
  */
-export function getWorkspaceFingerprint(workspaceRoot: string): string | null {
-  const state = getWorkspaceGitState(workspaceRoot);
-  if (!state) return null;
+export function getWorkspaceFingerprint(workspaceRoot: string, exclude: readonly string[] = []): string | null {
   try {
-    const diff = spawnSync('git', ['diff', 'HEAD', '--binary', '--no-ext-diff', '--no-textconv'], {
-      cwd: workspaceRoot,
-      timeout: 5000,
-      maxBuffer: 32 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    if (diff.error) return null;
-    const hash = createHash('sha256').update(state.head).update('\0').update(state.status).update('\0');
-    hash.update(diff.status === 0 ? diff.stdout : Buffer.alloc(0));
-    const base = state.root ?? workspaceRoot;
-    for (const line of state.status.split('\n')) {
-      if (!line.startsWith('?? ')) continue;
-      const rel = line.slice(3);
+    const topOut = gitBytes(workspaceRoot, ['rev-parse', '--show-toplevel']);
+    const head = gitBytes(workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
+    if (!topOut || !head) return null;
+    const top = topOut.toString('utf-8').trim();
+    const pathspec = ['--', ':(top)', ...relativeInside(top, exclude).map(rel => `:(exclude,top,literal)${rel}`)];
+    const status = gitBytes(workspaceRoot, ['status', '--porcelain=v1', '-z', '-uall', ...pathspec]);
+    const diff = gitBytes(workspaceRoot, ['diff', 'HEAD', '--binary', '--no-ext-diff', '--no-textconv', ...pathspec]);
+    if (!status || !diff) return null;
+    const hash = createHash('sha256').update(head).update('\0').update(status).update('\0').update(diff);
+    // -z keeps paths verbatim (no quoting of non-ASCII names); a rename or
+    // copy entry is followed by its source path.
+    const entries = status.toString('utf-8').split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry[0] === 'R' || entry[0] === 'C') { i++; continue; }
+      if (!entry.startsWith('?? ')) continue;
+      const rel = entry.slice(3);
       try {
-        const st = statSync(join(base, rel));
+        const st = statSync(join(top, rel));
         hash.update(`\0${rel}\0${st.size}\0${st.mtimeMs}`);
       } catch {
         hash.update(`\0${rel}\0gone`);
       }
     }
     return hash.digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/** Upper bound on entries {@link ignoredChangedSince} inspects. */
+export const IGNORED_SCAN_LIMIT = 200_000;
+/** Default walk bound, adjustable by tests. */
+export const ignoredScan = { limit: IGNORED_SCAN_LIMIT };
+
+/**
+ * Whether anything under the paths git ignores was created, written or
+ * removed at or after `sinceMs` (ai-sdlc#1845): neither the status nor the
+ * diff shows ignored files, so a shell write to `dist/` would otherwise go
+ * unseen. Walks the ignored entries (`git ls-files --others --ignored
+ * --directory`), comparing each file's and directory's mtime and ctime; a
+ * directory's mtime covers entries created or removed in it. Skips paths in
+ * `exclude`. Returns null (unknown) when git fails or the walk exceeds
+ * `limit` entries ({@link IGNORED_SCAN_LIMIT} by default).
+ */
+export function ignoredChangedSince(
+  workspaceRoot: string,
+  sinceMs: number,
+  exclude: readonly string[] = [],
+  limit: number = ignoredScan.limit,
+): boolean | null {
+  try {
+    const topOut = gitBytes(workspaceRoot, ['rev-parse', '--show-toplevel']);
+    if (!topOut) return null;
+    const top = topOut.toString('utf-8').trim();
+    const listed = gitBytes(workspaceRoot, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', ':(top)']);
+    if (!listed) return null;
+    const skip = new Set(exclude.map(p => resolve(p)));
+    const stack = listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel));
+    let seen = 0;
+    while (stack.length > 0) {
+      const path = stack.pop()!;
+      if (skip.has(path)) continue;
+      if (++seen > limit) return null;
+      let st;
+      try {
+        st = lstatSync(path);
+      } catch {
+        continue; // removed: its directory's mtime records that
+      }
+      if (st.mtimeMs >= sinceMs || st.ctimeMs >= sinceMs) return true;
+      if (st.isDirectory()) {
+        for (const name of readdirSync(path)) stack.push(join(path, name));
+      }
+    }
+    return false;
   } catch {
     return null;
   }

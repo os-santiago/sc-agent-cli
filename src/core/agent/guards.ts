@@ -268,6 +268,23 @@ export function explorationGrace(threshold: number): number {
   return Math.max(1, Math.ceil(threshold / 3));
 }
 
+/**
+ * An explicit read-only request (ai-sdlc#1845): the mutation-intent
+ * heuristic matches any "fix" or "modify", so "Explain how to fix X. Do not
+ * modify any files." would arm a fatal stop. The guard stays off when the
+ * prompt forbids changes or opens by asking for an explanation or analysis.
+ */
+const READ_ONLY_REQUEST_PATTERN = new RegExp([
+  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|commit|committing)\b`,
+  String.raw`\bread[-\s]only\b`,
+  String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
+].join('|'), 'i');
+
+export function requestsReadOnly(prompt: string): boolean {
+  return typeof prompt === 'string' && READ_ONLY_REQUEST_PATTERN.test(prompt);
+}
+
 export function countExplorationReads(toolsUsed: ToolUseRecord[]): number {
   return toolsUsed.reduce((n, t) => n + (EXPLORATION_READ_TOOLS.has(t.name) ? 1 : 0), 0);
 }
