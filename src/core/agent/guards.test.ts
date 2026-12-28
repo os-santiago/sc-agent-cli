@@ -23,7 +23,20 @@ import {
   MAX_HARMONY_REPROMPTS,
   buildHarmonyReprompt,
   buildHarmonyError,
+  DEFAULT_EXPLORATION_TURNS,
+  EXPLORATION_TURNS_ENV,
+  EXPLORATION_READ_TOOLS,
+  resolveExplorationThreshold,
+  explorationReadFloor,
+  explorationGrace,
+  countExplorationReads,
+  attemptedWorkspaceMutation,
+  decideExploration,
+  buildExplorationSteer,
+  ExplorationBudgetError,
+  requestsReadOnly,
 } from './guards.js';
+import { classifyError, EXIT_CODES } from '../../utils/exit-codes.js';
 import type { ToolUseRecord } from './tool-execution.js';
 
 // --- Empty-response guard ---------------------------------------------------
@@ -240,4 +253,116 @@ test('buildHarmonyError explains the provider format incompatibility', () => {
   assert.match(err.message, /Harmony markup tool calls inside content 3 times/);
   assert.match(err.message, /format incompatibility/);
   assert.match(err.message, /stream: false/);
+});
+// --- Exploration guard (ai-sdlc#1845) ---------------------------------------
+
+const reads = (n: number): ToolUseRecord[] => Array.from({ length: n }, (_, i) => ({ name: 'read_file', success: true, args: { path: `f${i}.ts` } }));
+const shells = (n: number): ToolUseRecord[] => Array.from({ length: n }, () => ({ name: 'run_shell', success: true, args: { command: 'ls' } }));
+
+test('resolveExplorationThreshold: off by default and on malformed values, whole integers only', () => {
+  assert.equal(DEFAULT_EXPLORATION_TURNS, 0);
+  assert.equal(EXPLORATION_TURNS_ENV, 'SC_EXPLORATION_TURNS');
+  assert.equal(resolveExplorationThreshold({}), 0);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_TURNS: '16' }), 16);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_TURNS: ' 30 ' }), 30);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_TURNS: '0' }), 0);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_TURNS: '-4' }), 0);
+  for (const bad of ['many', '0abc', '0.5', '1e2', '24abc', '', ' ']) {
+    assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_TURNS: bad }), 0, bad);
+  }
+});
+
+test('exploration read floor is two thirds of the calls and grace a third (at least 1) of the threshold', () => {
+  assert.equal(explorationReadFloor(24), 16);
+  assert.equal(explorationReadFloor(10), 7);
+  assert.equal(explorationGrace(24), 8);
+  assert.equal(explorationGrace(10), 4);
+  assert.equal(explorationGrace(1), 1);
+});
+
+test('read classes match the ai-sdlc trace read classes (repo_probe is not a read)', () => {
+  assert.deepEqual([...EXPLORATION_READ_TOOLS].sort(), ['code_query', 'list_dir', 'read_file', 'search_text']);
+  const used: ToolUseRecord[] = [
+    { name: 'read_file', success: true }, { name: 'list_dir', success: true }, { name: 'search_text', success: true },
+    { name: 'code_query', success: true }, { name: 'repo_probe', success: true }, { name: 'run_shell', success: true, args: { command: 'ls' } },
+    { name: 'git', success: true, args: { operation: 'status' } }, { name: 'read_file', success: false },
+  ];
+  assert.equal(countExplorationReads(used), 5);
+});
+
+test('attemptedWorkspaceMutation counts failed and refused writes but not memory_write', () => {
+  assert.equal(attemptedWorkspaceMutation(reads(3)), false);
+  assert.equal(attemptedWorkspaceMutation([...reads(3), { name: 'edit_file', success: false, error: 'old text not found', args: { path: 'a' } }]), true);
+  assert.equal(attemptedWorkspaceMutation([{ name: 'memory_write', success: true, args: { key: 'k' } }]), false);
+  assert.equal(attemptedWorkspaceMutation([{ name: 'run_shell', success: true, args: { command: "sed -i 's/a/b/' x.ts" } }]), true);
+});
+
+test('decideExploration counts tool-calling turns, not tool calls', () => {
+  const base = { enabled: true, threshold: 6, steeredAtTurn: null };
+  // 8 parallel reads per turn: 40 calls in 5 turns is still below the threshold.
+  assert.equal(decideExploration({ ...base, turns: 5, toolsUsed: reads(40) }), 'none');
+  assert.equal(decideExploration({ ...base, turns: 6, toolsUsed: reads(48) }), 'steer');
+  // Two thirds of the calls run: 16/24 steers, 15/24 not, 16/46 not, 31/46 steers.
+  assert.equal(decideExploration({ ...base, turns: 6, toolsUsed: [...reads(16), ...shells(8)] }), 'steer');
+  assert.equal(decideExploration({ ...base, turns: 6, toolsUsed: [...reads(15), ...shells(9)] }), 'none');
+  assert.equal(decideExploration({ ...base, turns: 6, toolsUsed: [...reads(16), ...shells(30)] }), 'none');
+  assert.equal(decideExploration({ ...base, turns: 6, toolsUsed: [...reads(31), ...shells(15)] }), 'steer');
+});
+
+test('decideExploration stops only after the grace in turns following the steer', () => {
+  const base = { enabled: true, threshold: 6, steeredAtTurn: 6 };
+  assert.equal(decideExploration({ ...base, turns: 7, toolsUsed: reads(60) }), 'none');
+  assert.equal(decideExploration({ ...base, turns: 8, toolsUsed: reads(60) }), 'stop');
+  // After the steer, the read share no longer matters: no change is what counts.
+  assert.equal(decideExploration({ ...base, turns: 8, toolsUsed: [...reads(6), ...shells(8)] }), 'stop');
+});
+
+test('decideExploration is off when disabled, at threshold 0, or after any mutating attempt', () => {
+  assert.equal(decideExploration({ enabled: false, threshold: 6, turns: 40, steeredAtTurn: null, toolsUsed: reads(40) }), 'none');
+  assert.equal(decideExploration({ enabled: true, threshold: 0, turns: 40, steeredAtTurn: null, toolsUsed: reads(40) }), 'none');
+  const edited: ToolUseRecord[] = [{ name: 'write_file', success: true, args: { path: 'a', content: 'x' } }, ...reads(40)];
+  assert.equal(decideExploration({ enabled: true, threshold: 6, turns: 40, steeredAtTurn: null, toolsUsed: edited }), 'none');
+  assert.equal(decideExploration({ enabled: true, threshold: 6, turns: 40, steeredAtTurn: 6, toolsUsed: edited }), 'none');
+});
+
+test('buildExplorationSteer asks for the change and a targeted re-read only, never forbids reading', () => {
+  const steer = buildExplorationSteer(6, 20, 2);
+  assert.match(steer, /^\n\n\[EXPLORATION — 6 tool turns, 20 reads, 0 changes\]/);
+  assert.match(steer, /Make the change now with edit_file or write_file/);
+  assert.match(steer, /re-read only the region you will change \(read_file with offset\/limit\)/);
+  assert.doesNotMatch(steer, /Do not re-read/);
+  assert.match(steer, /no changes are required/);
+  assert.match(steer, /next 2 tool turns/);
+  assert.match(steer, /exploration budget/);
+});
+
+test('ExplorationBudgetError is a loop abort (exit 23) by declaration and by marker', () => {
+  const err = new ExplorationBudgetError(8, 28);
+  assert.match(err.message, /^\[SC_EXPLORATION_BUDGET\] Model used 8 tool turns \(28 reads\)/);
+  assert.equal(err.exitCode, EXIT_CODES.LOOP_ABORT);
+  assert.equal(classifyError(err), EXIT_CODES.LOOP_ABORT);
+  assert.equal(classifyError(new Error(err.message)), EXIT_CODES.LOOP_ABORT);
+});
+
+test('requestsReadOnly: explicit read-only requests and explanation openers, not imperative fixes', () => {
+  for (const p of [
+    'Explain how to fix the bug in a.ts.',
+    'Find the bug. Do not modify any files.',
+    "Fix plan only; don't change anything.",
+    'Review the fix without editing the code.',
+    'Audit this module in read-only mode.',
+    'Investigate the failure; no code changes.',
+    'how would you fix the parser?',
+    'Find the bug and report how to fix it; do not alter any files.',
+    "Fix nothing yet: don't make any changes, just list the failing cases.",
+  ]) assert.equal(requestsReadOnly(p), true, p);
+  for (const p of [
+    'Fix the bug in a.ts',
+    'Implement the retry and update the docs.',
+    'Modify the parser so it accepts tabs. Explain the change in the commit message.',
+    'Add the field; changes must keep the schema stable.',
+    'Fix the bug in a.ts; do not push commits.',
+    'Fix the parser; do not modify the tests.',
+    'Fix it without touching any tests.',
+  ]) assert.equal(requestsReadOnly(p), false, p);
 });

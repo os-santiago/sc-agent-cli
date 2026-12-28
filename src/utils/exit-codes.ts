@@ -8,7 +8,8 @@
 //   20 provider error                 (network, timeout, 5xx, empty responses)
 //   21 auth error                     (401/403, invalid or missing API key)
 //   22 budget exhausted               (SC_BUDGET_EXCEEDED,  #408)
-//   23 agent-loop abort               (tool livelock, malformed-args storm)
+//   23 agent-loop abort               (tool livelock, malformed-args storm,
+//                                      exploration budget — ai-sdlc#1845)
 //   11 completed but not actionable   (SCC_NOT_ACTIONABLE/SCC_BLOCKED, #446; wired to process exit in #486)
 //   24 provider chain exhausted       (failover contract — every candidate failed, #425)
 //
@@ -42,7 +43,7 @@ export function classifyError(err: unknown): number {
   if (/\b401\b|\b403\b|unauthorized|forbidden|invalid.{0,12}api.?key|api.?key.{0,12}(invalid|missing|required)|requires?.{0,15}api.?key|authentication/.test(msg)) {
     return EXIT_CODES.AUTH_ERROR;
   }
-  if (/\[sc_livelock\]|tool livelock/.test(msg)) {
+  if (/\[sc_livelock\]|tool livelock|\[sc_exploration_budget\]/.test(msg)) {
     return EXIT_CODES.LOOP_ABORT;
   }
   if (/empty response|fetch|network|timeout|timed out|econnrefused|econnreset|enotfound|socket hang|api_error|\b5\d\d\b|rate.?limit/.test(msg)) {

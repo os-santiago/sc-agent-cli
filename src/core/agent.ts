@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import chalk from 'chalk';
 import type { Message, StreamDelta, AgentCallbacks, ToolCall } from './types.js';
 import { OpenAICompatibleProvider } from './provider.js';
+import { resolve as resolvePath } from 'node:path';
 import { resolveFailoverChain } from './failover.js';
 import type { CandidateAttempt } from './failover.js';
 import { PhaseTracker, READ_ONLY_PHASE_DENIED_TOOLS, countReviewerVerdictMarkers } from './roles.js';
@@ -22,7 +23,11 @@ import type { SandboxViolation, SandboxRunInfo } from '../utils/sandbox.js';
 import { resolveThrottleConfig } from '../utils/throttle.js';
 import {
   getWorkspaceGitState,
+  getWorkspaceFingerprint,
+  ignoredChangedSince,
+  ignoredBaseline,
   hasWorktreeChanges,
+  expectsWorkspaceMutation,
 } from '../utils/mutation-detector.js';
 import { redactSecrets, redactDeep, registerConfigSecrets } from '../utils/secret-redaction.js';
 import { DEFAULT_SYSTEM_PROMPT } from './agent/system-prompt.js';
@@ -63,6 +68,14 @@ import {
   countWorkspaceMutations,
   shouldRepromptZeroMutation,
   buildZeroMutationReprompt,
+  resolveExplorationThreshold,
+  decideExploration,
+  attemptedWorkspaceMutation,
+  countExplorationReads,
+  explorationGrace,
+  buildExplorationSteer,
+  ExplorationBudgetError,
+  requestsReadOnly,
 } from './agent/guards.js';
 import { maybeAutoSaveCheckpoint } from './agent/checkpointing.js';
 import { classifyRunOutcome, summarizeRunOutcome } from './agent/run-outcome.js';
@@ -378,6 +391,32 @@ export class Agent {
     // heredoc write the command classifier missed).
     const runGitStateBefore = unattendedRun ? getWorkspaceGitState(this.options.workspaceRoot) : null;
     const toolsUsed: ToolUseRecord[] = [];
+    // Exploration guard (ai-sdlc#1845): steer a read-only loop once, then
+    // stop it with a named reason instead of burning the step budget.
+    const explorationThreshold = resolveExplorationThreshold();
+    const explorationEnabled = unattendedRun && !suppressGuards && expectsWorkspaceMutation(userMessage) && !requestsReadOnly(userMessage);
+    // The agent's own outputs inside the worktree are not model progress.
+    const explorationExclude = this.options.auditLog ? [resolvePath(this.options.auditLog)] : [];
+    let explorationTurns = 0;
+    let explorationSteeredAt: number | null = null;
+    let explorationDisarmed = false;
+    // Content fingerprint at the start: a later difference (a write through
+    // a path the classifier misses, even of an already modified file, even if
+    // reverted later) is progress and disarms the guard for good. Without a
+    // usable fingerprint (no git, git failing) the worktree cannot be watched,
+    // so the guard stays off (fail safe).
+    const explorationArmed = explorationEnabled && explorationThreshold > 0;
+    // Date.now() is floored to the millisecond while file times keep the
+    // fraction: start the window at the next millisecond so files written
+    // just before never compare as later. The first
+    // check comes after a model call, far later than 1 ms.
+    const explorationSince = Date.now() + 1;
+    const explorationBaseline = explorationArmed
+      ? getWorkspaceFingerprint(this.options.workspaceRoot, explorationExclude) : null;
+    // Directories holding ignored entries at the start: their mtime records
+    // a later removal git no longer lists. Unknown keeps the guard off.
+    const explorationIgnored = explorationBaseline !== null ? ignoredBaseline(this.options.workspaceRoot, explorationExclude) : null;
+    if (explorationIgnored === null) explorationDisarmed = true;
 
     // Reset first chunk flag for new run
     this.isFirstChunk = true;
@@ -758,6 +797,53 @@ export class Agent {
           messages.push(result);
         }
         accumulateToolOutputSpend(this._contextBudgetReport, toolOutRequested, toolOutInjected);
+
+        // Exploration guard (ai-sdlc#1845). The steer rides on the last tool
+        // result (like the synthesis nudge) so the strict role sequence holds.
+        explorationTurns++;
+        if (!explorationDisarmed && explorationBaseline !== null && !attemptedWorkspaceMutation(toolsUsed)) {
+          // A changed or unreadable worktree disarms the guard for good.
+          const now = getWorkspaceFingerprint(this.options.workspaceRoot, explorationExclude);
+          if (now === null || now !== explorationBaseline) explorationDisarmed = true;
+        }
+        let exploration = explorationDisarmed ? 'none' : decideExploration({
+          enabled: explorationEnabled && explorationBaseline !== null,
+          threshold: explorationThreshold,
+          toolsUsed,
+          turns: explorationTurns,
+          steeredAtTurn: explorationSteeredAt,
+        });
+        // Files git ignores (dist/, build output) are not in the fingerprint;
+        // they are walked only before acting. A write there since the start,
+        // or a walk that cannot finish, disarms the guard for good.
+        if (exploration !== 'none' && ignoredChangedSince(this.options.workspaceRoot, explorationSince, explorationExclude, undefined, explorationIgnored ?? undefined) !== false) {
+          explorationDisarmed = true;
+          exploration = 'none';
+        }
+        if (exploration !== 'none') {
+          const turns = explorationTurns;
+          const reads = countExplorationReads(toolsUsed);
+          if (exploration === 'steer') {
+            explorationSteeredAt = turns;
+            const last = messages[messages.length - 1];
+            if (last && last.role === 'tool') {
+              last.content += buildExplorationSteer(turns, reads, explorationGrace(explorationThreshold));
+            }
+            this.auditRun.guard(iterations, 'exploration', 'steer', turns, reads);
+            if (!this.options.quiet) {
+              this.log(chalk.yellow(`\n  │ 🧭 ${turns} tool turns, ${reads} reads, no change — steering to act (exploration guard)...`));
+            }
+          } else if (!(
+            // Budgets take precedence: an exhausted one ends the run at the
+            // top of the loop with its own exit (22), as before.
+            (this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000)
+            || (this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens)
+            || (this.options.maxSteps && this._toolRunCount >= this.options.maxSteps)
+          )) {
+            this.auditRun.guard(iterations, 'exploration', 'stop', turns, reads);
+            throw new ExplorationBudgetError(turns, reads);
+          }
+        }
 
         // Summary for multiple tools
         if (isMultiple) {

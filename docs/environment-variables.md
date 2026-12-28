@@ -166,6 +166,18 @@ Maximum total time (ms) per provider attempt, including the streamed body.
 
 **Default:** `120000` (120s). Overridden by `model.timeout` in config or `--timeout`. Expiry counts as a retryable transport failure.
 
+### SC_EXPLORATION_TURNS
+
+Opt-in exploration guard for unattended runs (`-y` / `--permissions unlimited`) whose prompt requests changes. **Off unless set.** With a value K, after K model turns that called tools (parallel calls in one turn count once), with no workspace-mutating call (failed attempts count as attempts) and at least two thirds of the tool calls reads (`read_file`, `list_dir`, `search_text`, `code_query`), the model is steered once to make the change (re-reading only the region it will edit) or declare that no change is required. If a third of K more tool-calling turns pass still without one, the worktree is unchanged and no budget ran out, the run stops with `[SC_EXPLORATION_BUDGET]` and exit `23`. The guard needs a git worktree with a commit that it can fingerprint (the audit log is left out; files git ignores are checked before each steer or stop); without one, or if git fails, it stays off. It is off after the first mutating call, in planner/reviewer phases, and for prompts that explicitly forbid changes or ask for an explanation. Only a whole integer is read; anything else keeps it off.
+
+**Default:** unset (off). `0` also disables it.
+
+```bash
+# Bound read-only exploration of a weaker model
+export SC_EXPLORATION_TURNS=16
+scc chat -yq 'implement issue #446'
+```
+
 ### SC_ZERO_MUTATION_REPROMPTS
 
 Controls how many times the agent may block a turn that would complete with zero workspace mutations in unattended mode (`-y` / `--permissions unlimited`). When a prompt requests file changes but the model answers with prose only, the run is re-prompted to execute mutating tools instead of silently finishing as `SCC_NO_CHANGES`.

@@ -1,4 +1,5 @@
 import { isWorkspaceMutatingToolCall, expectsWorkspaceMutation, declaresNoChangesNeeded } from '../../utils/mutation-detector.js';
+import { EXIT_CODES } from '../../utils/exit-codes.js';
 import type { ToolUseRecord } from './tool-execution.js';
 
 /**
@@ -220,6 +221,125 @@ export function buildZeroMutationReprompt(used: number, budget: number, iteratio
     `The task requires modifying the workspace. Do NOT describe or paste the fix in prose — apply it now using the tools. ` +
     `If the task is genuinely read-only, or the requested change is already present, state explicitly that no changes are required and explain why.`
   );
+}
+
+// ---------------------------------------------------------------------------
+// Exploration guard (ai-sdlc#1845), opt-in: an unattended, mutation-scoped
+// run that keeps calling read tools without ever attempting a change trips
+// neither the livelock guard (it does call tools) nor the zero-mutation guard
+// (its turn never ends), so it burns the whole step budget. With
+// SC_EXPLORATION_TURNS=K, after K model turns that called tools, with no
+// workspace-mutating call and two thirds of the tool calls reads, the run is
+// steered once; if `explorationGrace(K)` more tool-calling turns pass still
+// without one, it stops with [SC_EXPLORATION_BUDGET] (exit 23). Turns, not
+// tool calls, are counted, so a model that batches parallel reads is not
+// stopped sooner. Counts only, never model prose. Only exploration before the
+// first change counts: once a mutating call was attempted the guard is off.
+// ---------------------------------------------------------------------------
+
+/** Off by default until a regression battery shows no loss on delivering models. */
+export const DEFAULT_EXPLORATION_TURNS = 0;
+export const EXPLORATION_TURNS_ENV = 'SC_EXPLORATION_TURNS';
+
+/**
+ * Read-only tools, aligned with the ai-sdlc step trace's read classes
+ * (read, list, search, query): repo_probe is not counted as a read.
+ */
+export const EXPLORATION_READ_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'search_text', 'code_query']);
+
+/**
+ * Tool-calling turn threshold of the exploration guard. Only a whole integer
+ * string is read; unset, empty or invalid values ("0abc", "0.5", "1e2") keep
+ * the guard off (the default), 0 disables it, negatives clamp to 0.
+ */
+export function resolveExplorationThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env[EXPLORATION_TURNS_ENV] ?? '').trim();
+  if (!/^-?\d+$/.test(raw)) return DEFAULT_EXPLORATION_TURNS;
+  return Math.max(0, Number(raw));
+}
+
+/** Read calls needed among `calls` tool calls before the steer: two thirds of them. */
+export function explorationReadFloor(calls: number): number {
+  return Math.ceil((calls * 2) / 3);
+}
+
+/** Tool-calling turns allowed after the steer before the stop: a third of the threshold, at least one. */
+export function explorationGrace(threshold: number): number {
+  return Math.max(1, Math.ceil(threshold / 3));
+}
+
+/**
+ * An explicit read-only request (ai-sdlc#1845): the mutation-intent
+ * heuristic matches any "fix" or "modify", so "Explain how to fix X. Do not
+ * modify any files." would arm a fatal stop. The guard stays off when the
+ * prompt forbids changes or opens by asking for an explanation or analysis.
+ */
+const READ_ONLY_REQUEST_PATTERN = new RegExp([
+  // Only a global prohibition: "do not modify any files", "without
+  // editing the code". "do not push commits" or "do not modify the tests"
+  // restrict part of an editing task and keep the guard on.
+  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)\s+(?:anything|any\s+(?:files?|code)|(?:the\s+)?(?:files?|code|codebase|workspace|worktree|repo|repository|source))\b`,
+  String.raw`\b(?:do\s+not|don'?t|never)\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`\bread[-\s]only\b`,
+  String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
+].join('|'), 'i');
+
+export function requestsReadOnly(prompt: string): boolean {
+  return typeof prompt === 'string' && READ_ONLY_REQUEST_PATTERN.test(prompt);
+}
+
+export function countExplorationReads(toolsUsed: ToolUseRecord[]): number {
+  return toolsUsed.reduce((n, t) => n + (EXPLORATION_READ_TOOLS.has(t.name) ? 1 : 0), 0);
+}
+
+/** True once any workspace-mutating call was attempted, whatever its outcome. */
+export function attemptedWorkspaceMutation(toolsUsed: ToolUseRecord[]): boolean {
+  return toolsUsed.some(t => isWorkspaceMutatingToolCall(t.name, t.args));
+}
+
+export type ExplorationAction = 'none' | 'steer' | 'stop';
+
+export interface ExplorationCheck {
+  /** unattended run, guards not suppressed, mutation-scoped prompt, usable worktree baseline. */
+  enabled: boolean;
+  threshold: number;
+  toolsUsed: ToolUseRecord[];
+  /** Model turns that called tools so far. */
+  turns: number;
+  /** `turns` when the steer was sent, null before. */
+  steeredAtTurn: number | null;
+}
+
+export function decideExploration(c: ExplorationCheck): ExplorationAction {
+  if (!c.enabled || c.threshold <= 0 || attemptedWorkspaceMutation(c.toolsUsed)) return 'none';
+  if (c.steeredAtTurn === null) {
+    return c.turns >= c.threshold && countExplorationReads(c.toolsUsed) >= explorationReadFloor(c.toolsUsed.length) ? 'steer' : 'none';
+  }
+  return c.turns - c.steeredAtTurn >= explorationGrace(c.threshold) ? 'stop' : 'none';
+}
+
+export function buildExplorationSteer(turns: number, reads: number, grace: number): string {
+  return (
+    `\n\n[EXPLORATION — ${turns} tool turns, ${reads} reads, 0 changes] ` +
+    `You have explored enough to act. Make the change now with edit_file or write_file. ` +
+    `Earlier tool results may have been shortened to save context: if you need the exact current text for an edit, ` +
+    `re-read only the region you will change (read_file with offset/limit), not whole files. ` +
+    `If no change is needed, end your turn stating that no changes are required and cite the file and line that show it. ` +
+    `If neither happens within the next ${grace} tool turns, the run stops (exploration budget).`
+  );
+}
+
+/** The exploration stop: a loop abort (exit 23) with its own marker. */
+export class ExplorationBudgetError extends Error {
+  readonly exitCode = EXIT_CODES.LOOP_ABORT;
+  constructor(readonly turns: number, readonly reads: number) {
+    super(
+      `[SC_EXPLORATION_BUDGET] Model used ${turns} tool turns (${reads} reads) without changing the workspace, ` +
+      `including the turns after it was told to act — stopping run (exploration budget).`
+    );
+    this.name = 'ExplorationBudgetError';
+  }
 }
 
 // ---------------------------------------------------------------------------

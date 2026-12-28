@@ -30,7 +30,7 @@ Codes apply to headless/batch runs (`sc chat <prompt>`,
 | `20` | `PROVIDER_ERROR` | Provider failure **outside** the failover envelope — e.g. the consecutive-empty-response abort | `Error: …` on stderr |
 | `21` | `AUTH_ERROR` | Auth failure **before the network** — missing/invalid credentials for a known provider host (config validation) | `Error: …` on stderr |
 | `22` | `BUDGET_EXCEEDED` | Execution budget hit — `--max-steps`/`SC_MAX_STEPS`, `--max-seconds`/`SC_MAX_SECONDS`, `--max-total-tokens`/`SC_MAX_TOTAL_TOKENS` | `SC_BUDGET_EXCEEDED <steps\|seconds\|tokens>` |
-| `23` | `LOOP_ABORT` | Agent-loop abort — tool livelock (`--livelock-threshold`, default 3 under `-y`), malformed-args storm | `Error: [SC_LIVELOCK] …` on stderr |
+| `23` | `LOOP_ABORT` | Agent-loop abort — tool livelock (`--livelock-threshold`, default 3 under `-y`), malformed-args storm, opt-in exploration budget (a read-only loop before the first change, `SC_EXPLORATION_TURNS`) | `Error: [SC_LIVELOCK] …` / `Error: [SC_EXPLORATION_BUDGET] …` on stderr |
 | `24` | `PROVIDER_EXHAUSTED` | Every failover candidate exhausted — any HTTP/transport failure (incl. live `401`/`500`) after retries/cascade | `Error: All provider candidates exhausted …` on stderr |
 | `130` | — | `SIGINT` during a batch run | manifest `exit_reason: "interrupted"` |
 | `143` | — | `SIGTERM` during a batch run (e.g. CI `timeout`) | manifest `exit_reason: "interrupted"` |
@@ -50,9 +50,9 @@ mirrors this table as `exitKind` and adds `budgetKind`
 Errors thrown by a run are classified by `classifyError()`
 (`src/utils/exit-codes.ts`). Precedence:
 
-1. **Declared `exitCode` wins** — `ProviderFailoverError` declares `24`.
+1. **Declared `exitCode` wins** — `ProviderFailoverError` declares `24`, `ExplorationBudgetError` declares `23`.
 2. Auth patterns (`401`/`403`, "requires an API key", …) → `21`.
-3. Livelock marker (`[SC_LIVELOCK]`, "tool livelock") → `23`.
+3. Livelock and exploration markers (`[SC_LIVELOCK]`, "tool livelock", `[SC_EXPLORATION_BUDGET]`) → `23`.
 4. Provider patterns (fetch/network/timeout/5xx/empty response/rate limit) → `20`.
 5. Anything else → `1`.
 
