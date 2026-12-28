@@ -275,7 +275,10 @@ export function explorationGrace(threshold: number): number {
  * prompt forbids changes or opens by asking for an explanation or analysis.
  */
 const READ_ONLY_REQUEST_PATTERN = new RegExp([
-  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|commit|committing|alter|altering|update|updating|delete|deleting|remove|removing|create|creating|rewrite|rewriting|patch|patching|apply|applying|push|pushing)\b`,
+  // Only a global prohibition: "do not modify any files", "without
+  // editing the code". "do not push commits" or "do not modify the tests"
+  // restrict part of an editing task and keep the guard on.
+  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)\s+(?:anything|any\s+(?:files?|code)|(?:the\s+)?(?:files?|code|codebase|workspace|worktree|repo|repository|source))\b`,
   String.raw`\b(?:do\s+not|don'?t|never)\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
   String.raw`\bread[-\s]only\b`,
   String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,

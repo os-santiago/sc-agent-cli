@@ -361,5 +361,8 @@ test('requestsReadOnly: explicit read-only requests and explanation openers, not
     'Implement the retry and update the docs.',
     'Modify the parser so it accepts tabs. Explain the change in the commit message.',
     'Add the field; changes must keep the schema stable.',
+    'Fix the bug in a.ts; do not push commits.',
+    'Fix the parser; do not modify the tests.',
+    'Fix it without touching any tests.',
   ]) assert.equal(requestsReadOnly(p), false, p);
 });

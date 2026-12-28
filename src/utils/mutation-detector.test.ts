@@ -536,3 +536,37 @@ test('getWorkspaceFingerprint: a same-size rewrite of an untracked file with its
     assert.notEqual(getWorkspaceFingerprint(root), base);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('ignoredChangedSince: the root is watched even with no ignored entries (an ignored file created and removed there)', async () => {
+  const root = committedRepo();
+  try {
+    writeFileSync(join(root, '.gitignore'), '*.log\n');
+    spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'logs'], { cwd: root });
+    const dirs = ignoredParentDirs(root);
+    assert.deepEqual(dirs, []);
+    await tick();
+    const since = Date.now();
+    await tick();
+    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), false);
+    writeFileSync(join(root, 'tmp.log'), 'x\n');
+    rmSync(join(root, 'tmp.log'));
+    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('getWorkspaceFingerprint: an untracked symlink retargeted to another missing path changes it', async (ctx) => {
+  const root = committedRepo();
+  try {
+    try {
+      symlinkSync('missing-a', join(root, 'link'));
+    } catch {
+      ctx.skip(); // symlinks need a privilege on some Windows hosts
+    }
+    const base = getWorkspaceFingerprint(root);
+    assert.ok(base);
+    await tick();
+    rmSync(join(root, 'link'));
+    symlinkSync('missing-b', join(root, 'link'));
+    assert.notEqual(getWorkspaceFingerprint(root), base);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

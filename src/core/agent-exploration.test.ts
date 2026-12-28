@@ -5,7 +5,7 @@
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Agent } from './agent.js';
@@ -303,9 +303,11 @@ test('a rewrite of an untracked file with a non-ASCII name disarms the guard', a
 test('fail safe: a worktree that is unreadable for one turn stays disarmed after it comes back', async () => {
   vi.stubEnv('SC_EXPLORATION_TURNS', '6');
   const root = workspace();
+  let head = '';
   const { result, calls } = await readLoop(agent(root), 12, n => {
-    if (n === 3) renameSync(join(root, '.git'), join(root, '.git-away'));
-    if (n === 4) renameSync(join(root, '.git-away'), join(root, '.git'));
+    // In place, so the root directory itself does not change.
+    if (n === 3) { head = readFileSync(join(root, '.git', 'HEAD'), 'utf8'); writeFileSync(join(root, '.git', 'HEAD'), 'garbage\n'); }
+    if (n === 4) writeFileSync(join(root, '.git', 'HEAD'), head);
   });
   assert.equal(calls, 13);
   assert.equal(steers(result).length, 0);
@@ -351,6 +353,20 @@ test('removing an ignored file that git then stops listing disarms the guard', a
   writeFileSync(join(root, 'sub', 'x.log'), 'x\n');
   const { result, calls } = await readLoop(agent(root), 12, n => { if (n === 3) rmSync(join(root, 'sub', 'x.log')); },
     'No changes are required beyond the cleanup.');
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
+});
+
+test('an ignored file created and removed at the root before the threshold disarms the guard', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  writeFileSync(join(root, '.gitignore'), '*.log\n');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.gitignore'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'logs'], { cwd: root, stdio: 'ignore' });
+  const { result, calls } = await readLoop(agent(root), 12, n => {
+    if (n === 3) writeFileSync(join(root, 'tmp.log'), 'x\n');
+    if (n === 4) rmSync(join(root, 'tmp.log'));
+  }, 'No changes are required beyond the scratch log.');
   assert.equal(calls, 13);
   assert.equal(steers(result).length, 0);
 });

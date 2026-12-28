@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Message } from '../core/types.js';
 
@@ -61,6 +61,8 @@ export function getWorkspaceGitState(workspaceRoot: string): WorkspaceGitState |
     return null;
   }
 }
+
+const isMissing = (err: unknown) => (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
 
 /** Run git in the workspace; null on a spawn error or a nonzero exit. */
 function gitBytes(workspaceRoot: string, args: string[]): Buffer | null {
@@ -139,13 +141,17 @@ export function getWorkspaceFingerprint(workspaceRoot: string, exclude: readonly
       if (entry[0] === 'R' || entry[0] === 'C') { i++; continue; }
       if (!entry.startsWith('?? ')) continue;
       const rel = entry.slice(3);
+      let st;
       try {
-        const st = statSync(join(top, rel));
-        // ctime too: a rewrite that restores size and mtime still moves ctime.
-        hash.update(`\0${rel}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}`);
-      } catch {
+        // lstat: a symlink's own target change counts, even to a missing path.
+        st = lstatSync(join(top, rel));
+      } catch (err) {
+        if (!isMissing(err)) return null;
         hash.update(`\0${rel}\0gone`);
+        continue;
       }
+      // ctime too: a rewrite that restores size and mtime still moves ctime.
+      hash.update(`\0${rel}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}`);
     }
     return hash.digest('hex');
   } catch {
@@ -163,13 +169,13 @@ export const ignoredScan = { limit: IGNORED_SCAN_LIMIT };
  * --others --ignored --directory --full-name`; wholly ignored directories
  * come collapsed to one entry), or null when git fails.
  */
-function listIgnoredPaths(workspaceRoot: string): string[] | null {
+function listIgnoredPaths(workspaceRoot: string): { top: string; paths: string[] } | null {
   const top = gitTopLevel(workspaceRoot);
   if (!top) return null;
   // --full-name: root-relative even when scc runs from a subdirectory.
   const listed = gitBytes(workspaceRoot, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--full-name', '--', ':(top)']);
   if (!listed) return null;
-  return listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel.replace(/\/$/, '')));
+  return { top, paths: listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel.replace(/\/$/, ''))) };
 }
 
 /**
@@ -180,22 +186,20 @@ function listIgnoredPaths(workspaceRoot: string): string[] | null {
  */
 export function ignoredParentDirs(workspaceRoot: string): string[] | null {
   try {
-    const paths = listIgnoredPaths(workspaceRoot);
-    return paths ? [...new Set(paths.map(p => dirname(p)))] : null;
+    const listed = listIgnoredPaths(workspaceRoot);
+    return listed ? [...new Set(listed.paths.map(p => dirname(p)))] : null;
   } catch {
     return null;
   }
 }
 
-const isMissing = (err: unknown) => (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
-
 /**
  * Whether anything under the paths git ignores was created, written or
  * removed at or after `sinceMs` (ai-sdlc#1845): neither the status nor the
  * diff shows ignored files, so a shell write to `dist/` would otherwise go
- * unseen. Compares the mtime and ctime of the directories holding ignored
- * entries (now, and `watchDirs` from the start of the run, so removals
- * count), then walks the ignored entries. Skips paths in `exclude`. Returns
+ * unseen. Compares the mtime and ctime of the repository root and of the
+ * directories holding ignored entries (now, and `watchDirs` from the start
+ * of the run, so removals count), then walks the ignored entries. Skips paths in `exclude`. Returns
  * null (unknown) when git fails, a path cannot be inspected for a reason
  * other than being gone, or the walk exceeds `limit` entries
  * ({@link IGNORED_SCAN_LIMIT} by default).
@@ -208,10 +212,13 @@ export function ignoredChangedSince(
   watchDirs: readonly string[] = [],
 ): boolean | null {
   try {
-    const paths = listIgnoredPaths(workspaceRoot);
-    if (!paths) return null;
+    const listed = listIgnoredPaths(workspaceRoot);
+    if (!listed) return null;
+    const { top, paths } = listed;
     const changed = (st: { mtimeMs: number; ctimeMs: number }) => st.mtimeMs >= sinceMs || st.ctimeMs >= sinceMs;
-    for (const dir of new Set([...watchDirs, ...paths.map(p => dirname(p))])) {
+    // The root is always watched: an ignored file created and removed there
+    // leaves no entry to list (the agent's audit log exists before the start).
+    for (const dir of new Set([top, ...watchDirs, ...paths.map(p => dirname(p))])) {
       let st;
       try {
         st = lstatSync(dir);
