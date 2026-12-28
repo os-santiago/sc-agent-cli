@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Message } from '../core/types.js';
 
 export interface WorkspaceGitState {
@@ -75,11 +75,36 @@ function gitBytes(workspaceRoot: string, args: string[]): Buffer | null {
   return res.stdout;
 }
 
-/** Repo-root-relative paths of `exclude` (absolute) that lie inside `top`. */
+/**
+ * Canonical form of a path, so it compares equal to what git reports: macOS
+ * temp dirs sit under a symlink (/var -> /private/var) and Windows may hand
+ * out 8.3 short names or a different case. A path that does not exist yet
+ * is resolved through its parent.
+ */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    try {
+      return join(realpathSync.native(dirname(absolute)), basename(absolute));
+    } catch {
+      return absolute;
+    }
+  }
+}
+
+/** Canonical repo top-level reported by git, or null. */
+function gitTopLevel(workspaceRoot: string): string | null {
+  const out = gitBytes(workspaceRoot, ['rev-parse', '--show-toplevel']);
+  return out ? canonicalPath(out.toString('utf-8').trim()) : null;
+}
+
+/** Repo-root-relative paths of `exclude` that lie inside `top` (canonical). */
 function relativeInside(top: string, exclude: readonly string[]): string[] {
   const out: string[] = [];
   for (const path of exclude) {
-    const rel = relative(top, resolve(path));
+    const rel = relative(top, canonicalPath(path));
     if (rel && !rel.startsWith('..') && !isAbsolute(rel)) out.push(rel.split(sep).join('/'));
   }
   return out;
@@ -98,10 +123,9 @@ function relativeInside(top: string, exclude: readonly string[]): string[] {
  */
 export function getWorkspaceFingerprint(workspaceRoot: string, exclude: readonly string[] = []): string | null {
   try {
-    const topOut = gitBytes(workspaceRoot, ['rev-parse', '--show-toplevel']);
+    const top = gitTopLevel(workspaceRoot);
     const head = gitBytes(workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
-    if (!topOut || !head) return null;
-    const top = topOut.toString('utf-8').trim();
+    if (!top || !head) return null;
     const pathspec = ['--', ':(top)', ...relativeInside(top, exclude).map(rel => `:(exclude,top,literal)${rel}`)];
     const status = gitBytes(workspaceRoot, ['status', '--porcelain=v1', '-z', '-uall', ...pathspec]);
     const diff = gitBytes(workspaceRoot, ['diff', 'HEAD', '--binary', '--no-ext-diff', '--no-textconv', ...pathspec]);
@@ -150,13 +174,12 @@ export function ignoredChangedSince(
   limit: number = ignoredScan.limit,
 ): boolean | null {
   try {
-    const topOut = gitBytes(workspaceRoot, ['rev-parse', '--show-toplevel']);
-    if (!topOut) return null;
-    const top = topOut.toString('utf-8').trim();
+    const top = gitTopLevel(workspaceRoot);
+    if (!top) return null;
     const listed = gitBytes(workspaceRoot, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', ':(top)']);
     if (!listed) return null;
-    const skip = new Set(exclude.map(p => resolve(p)));
-    const stack = listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel));
+    const skip = new Set(exclude.map(canonicalPath));
+    const stack = listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel.replace(/\/$/, '')));
     let seen = 0;
     while (stack.length > 0) {
       const path = stack.pop()!;

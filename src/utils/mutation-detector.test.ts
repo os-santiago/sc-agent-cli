@@ -1,6 +1,6 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -434,4 +434,29 @@ test('ignoredChangedSince: sees writes, creations and removals under ignored pat
     assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')]), true, 'a removal moves the directory mtime');
     assert.equal(ignoredChangedSince(join(tmpdir()), since), null, 'not a repository');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('exclusions match when the workspace is reached through a symlink (macOS /var -> /private/var)', async () => {
+  const real = committedRepo();
+  const holder = mkdtempSync(join(tmpdir(), 'fingerprint-link-'));
+  const link = join(holder, 'repo');
+  try {
+    symlinkSync(real, link, 'junction'); // a junction needs no privilege on Windows
+    const audit = join(link, 'audit.jsonl');
+    writeFileSync(audit, '{}\n');
+    const base = getWorkspaceFingerprint(link, [audit]);
+    assert.ok(base);
+    writeFileSync(audit, '{}\n{}\n');
+    assert.equal(getWorkspaceFingerprint(link, [audit]), base);
+    mkdirSync(join(link, 'dist'));
+    writeFileSync(join(link, 'dist', 'audit.jsonl'), '{}\n');
+    const since = Date.now() + 20;
+    while (Date.now() < since + 10) await new Promise(r => setTimeout(r, 5));
+    writeFileSync(join(link, 'dist', 'audit.jsonl'), '{}\n{}\n');
+    assert.equal(ignoredChangedSince(link, since, [join(link, 'dist', 'audit.jsonl')]), false);
+    assert.equal(ignoredChangedSince(link, since), true);
+  } finally {
+    rmSync(holder, { recursive: true, force: true });
+    rmSync(real, { recursive: true, force: true });
+  }
 });
