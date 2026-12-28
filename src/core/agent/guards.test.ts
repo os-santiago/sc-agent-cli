@@ -266,9 +266,14 @@ test('resolveExplorationThreshold: default, override, 0 disables, invalid falls 
   assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: '0' }), 0);
   assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: 'many' }), 24);
   assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: '-4' }), 0);
+  // Only a whole integer is read: a numeric prefix never disables or shifts the guard.
+  for (const bad of ['0abc', '0.5', '1e2', '24abc', '', ' ']) {
+    assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: bad }), 24, bad);
+  }
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: ' 30 ' }), 30);
 });
 
-test('exploration read floor is two thirds and grace a third (at least 1) of the threshold', () => {
+test('exploration read floor is two thirds of the steps and grace a third (at least 1) of the threshold', () => {
   assert.equal(explorationReadFloor(24), 16);
   assert.equal(explorationReadFloor(10), 7);
   assert.equal(explorationGrace(24), 8);
@@ -299,6 +304,10 @@ test('decideExploration steers exactly at the threshold with enough reads', () =
   // 16 reads + 8 shell steps: the floor holds; 15 reads + 9 shell steps: not exploration.
   assert.equal(decideExploration({ ...base, toolsUsed: [...reads(16), ...shells(8)] }), 'steer');
   assert.equal(decideExploration({ ...base, toolsUsed: [...reads(15), ...shells(9)] }), 'none');
+  // Two thirds of the steps actually run, not of the threshold.
+  assert.equal(decideExploration({ ...base, toolsUsed: [...reads(16), ...shells(30)] }), 'none');
+  assert.equal(decideExploration({ ...base, toolsUsed: [...reads(30), ...shells(16)] }), 'none');
+  assert.equal(decideExploration({ ...base, toolsUsed: [...reads(31), ...shells(15)] }), 'steer');
 });
 
 test('decideExploration stops only after the grace following the steer', () => {

@@ -142,9 +142,10 @@ test('a worktree change the classifier missed disarms the guard for the rest of 
   let reads = 0;
   vi.spyOn(readFileTool, 'execute').mockImplementation(async (args, ctx) => {
     // The 3rd read stands in for a shell heredoc write no tool classifier sees.
-    // The 7th read reverts it: the guard stays off, as after any first change.
+    // The 5th read reverts it, before the threshold: the change was still
+    // observed, and the guard stays off, as after any first change.
     if (++reads === 3) writeFileSync(join(root, 'b.ts'), 'export const b = 2;\n');
-    if (reads === 7) rmSync(join(root, 'b.ts'));
+    if (reads === 5) rmSync(join(root, 'b.ts'));
     return realRead(args, ctx);
   });
   let calls = 0;
@@ -161,4 +162,32 @@ test('the step budget still ends the run first when it is smaller than the guard
   await a.run('Fix the bug in a.ts');
   assert.equal(a.getStats().budgetExceeded, 'steps');
   assert.equal(a.getStats().toolRunCount, 4);
+});
+
+test('a rewrite of an already modified file disarms the guard', async () => {
+  vi.stubEnv('SC_EXPLORATION_STEPS', '6');
+  const root = workspace(true);
+  writeFileSync(join(root, 'a.ts'), 'export const a = 2;\n'); // modified before the run
+  const a = agent(root);
+  const realRead = readFileTool.execute.bind(readFileTool);
+  let reads = 0;
+  vi.spyOn(readFileTool, 'execute').mockImplementation(async (args, ctx) => {
+    // Same porcelain status and HEAD before and after: only the content differs.
+    if (++reads === 3) writeFileSync(join(root, 'a.ts'), 'export const a = 3;\n');
+    return realRead(args, ctx);
+  });
+  let calls = 0;
+  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => ++calls <= 12 ? read() : { content: 'No changes are required beyond the rewrite already applied.' });
+  const result = await a.run('Fix the bug in a.ts');
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
+});
+
+test('a step budget exhausted by the same batch as the grace wins over the exploration stop', async () => {
+  vi.stubEnv('SC_EXPLORATION_STEPS', '6'); // steer at 6, stop at 8
+  const a = agent(workspace(), { maxSteps: 8 });
+  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => read());
+  await a.run('Fix the bug in a.ts'); // resolves: no ExplorationBudgetError
+  assert.equal(a.getStats().budgetExceeded, 'steps');
+  assert.equal(a.getStats().toolRunCount, 8);
 });

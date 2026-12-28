@@ -22,6 +22,7 @@ import type { SandboxViolation, SandboxRunInfo } from '../utils/sandbox.js';
 import { resolveThrottleConfig } from '../utils/throttle.js';
 import {
   getWorkspaceGitState,
+  getWorkspaceFingerprint,
   hasWorktreeChanges,
   expectsWorkspaceMutation,
 } from '../utils/mutation-detector.js';
@@ -66,6 +67,7 @@ import {
   buildZeroMutationReprompt,
   resolveExplorationThreshold,
   decideExploration,
+  attemptedWorkspaceMutation,
   countExplorationReads,
   explorationGrace,
   buildExplorationSteer,
@@ -391,6 +393,11 @@ export class Agent {
     const explorationEnabled = unattendedRun && !suppressGuards && expectsWorkspaceMutation(userMessage);
     let explorationSteeredAt: number | null = null;
     let explorationDisarmed = false;
+    // Content fingerprint at the start: a later difference (a write through
+    // a path the classifier misses, even of an already modified file, even if
+    // reverted later) is progress and disarms the guard for good.
+    const explorationBaseline = explorationEnabled && explorationThreshold > 0
+      ? getWorkspaceFingerprint(this.options.workspaceRoot) : null;
 
     // Reset first chunk flag for new run
     this.isFirstChunk = true;
@@ -774,6 +781,10 @@ export class Agent {
 
         // Exploration guard (ai-sdlc#1845). The steer rides on the last tool
         // result (like the synthesis nudge) so the strict role sequence holds.
+        if (!explorationDisarmed && explorationBaseline !== null && !attemptedWorkspaceMutation(toolsUsed)) {
+          const now = getWorkspaceFingerprint(this.options.workspaceRoot);
+          if (now !== null && now !== explorationBaseline) explorationDisarmed = true;
+        }
         const exploration = explorationDisarmed ? 'none' : decideExploration({
           enabled: explorationEnabled,
           threshold: explorationThreshold,
@@ -783,11 +794,7 @@ export class Agent {
         if (exploration !== 'none') {
           const steps = toolsUsed.length;
           const reads = countExplorationReads(toolsUsed);
-          // A change made through a path the classifier misses (a shell
-          // heredoc) is progress: the guard is off for the rest of the run.
-          if (hasWorktreeChanges(runGitStateBefore, getWorkspaceGitState(this.options.workspaceRoot))) {
-            explorationDisarmed = true;
-          } else if (exploration === 'steer') {
+          if (exploration === 'steer') {
             explorationSteeredAt = steps;
             const last = messages[messages.length - 1];
             if (last && last.role === 'tool') {
@@ -797,7 +804,13 @@ export class Agent {
             if (!this.options.quiet) {
               this.log(chalk.yellow(`\n  │ 🧭 ${steps} tool steps, ${reads} reads, no change — steering to act (exploration guard)...`));
             }
-          } else {
+          } else if (!(
+            // Budgets take precedence: an exhausted one ends the run at the
+            // top of the loop with its own exit (22), as before.
+            (this.options.maxSeconds && Date.now() - runStartTime >= this.options.maxSeconds * 1000)
+            || (this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens)
+            || (this.options.maxSteps && this._toolRunCount >= this.options.maxSteps)
+          )) {
             this.auditRun.guard(iterations, 'exploration', 'stop', steps, reads);
             throw new ExplorationBudgetError(steps, reads);
           }

@@ -170,7 +170,7 @@ Maximum total time (ms) per provider attempt, including the streamed body.
 
 Tool-step threshold of the exploration guard in unattended runs (`-y` / `--permissions unlimited`) whose prompt requests changes. After this many tool steps with no workspace-mutating call (failed attempts count as attempts) and at least two thirds of them reads (`read_file`, `list_dir`, `search_text`, `code_query`, `repo_probe`), the model is steered once to make the change or declare that no change is required. If a third of the threshold more steps pass still without one, and the git worktree is unchanged, the run stops with `[SC_EXPLORATION_BUDGET]` and exit `23` instead of exhausting the step budget. The guard is off after the first mutating call and in planner/reviewer phases.
 
-**Default:** `24` (`0` disables the guard)
+**Default:** `24` (`0` disables the guard; only a whole integer is read, anything else uses the default)
 
 ```bash
 # A large repository that needs more reading before its first edit

@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Message } from '../core/types.js';
 
 export interface WorkspaceGitState {
@@ -52,6 +55,44 @@ export function getWorkspaceGitState(workspaceRoot: string): WorkspaceGitState |
       head: headRes.status === 0 ? (headRes.stdout || '').trim() : '',
       ...(root ? { root } : {}),
     };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Content fingerprint of the workspace (ai-sdlc#1845): a digest over HEAD,
+ * the porcelain status, the tracked diff against HEAD and each untracked
+ * file's size and modification time. Unlike {@link getWorkspaceGitState} it
+ * changes when an already modified file is written again. Returns null when
+ * the workspace is not a git repository, git fails, or the diff exceeds the
+ * buffer — callers treat null as unknown, never as a change.
+ */
+export function getWorkspaceFingerprint(workspaceRoot: string): string | null {
+  const state = getWorkspaceGitState(workspaceRoot);
+  if (!state) return null;
+  try {
+    const diff = spawnSync('git', ['diff', 'HEAD', '--binary', '--no-ext-diff', '--no-textconv'], {
+      cwd: workspaceRoot,
+      timeout: 5000,
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (diff.error) return null;
+    const hash = createHash('sha256').update(state.head).update('\0').update(state.status).update('\0');
+    hash.update(diff.status === 0 ? diff.stdout : Buffer.alloc(0));
+    const base = state.root ?? workspaceRoot;
+    for (const line of state.status.split('\n')) {
+      if (!line.startsWith('?? ')) continue;
+      const rel = line.slice(3);
+      try {
+        const st = statSync(join(base, rel));
+        hash.update(`\0${rel}\0${st.size}\0${st.mtimeMs}`);
+      } catch {
+        hash.update(`\0${rel}\0gone`);
+      }
+    }
+    return hash.digest('hex');
   } catch {
     return null;
   }

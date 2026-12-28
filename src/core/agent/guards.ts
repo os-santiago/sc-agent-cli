@@ -242,18 +242,19 @@ export const EXPLORATION_STEPS_ENV = 'SC_EXPLORATION_STEPS';
 export const EXPLORATION_READ_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'search_text', 'code_query', 'repo_probe']);
 
 /**
- * Tool-step threshold of the exploration guard. Env override follows the
- * SC_ZERO_MUTATION_REPROMPTS convention: invalid values fall back to the
- * default, 0 disables the guard.
+ * Tool-step threshold of the exploration guard. Only a whole integer string
+ * is read ("0abc", "0.5" and "1e2" are invalid, not 0 or 1): invalid values
+ * fall back to the default, 0 disables the guard, negatives clamp to 0.
  */
 export function resolveExplorationThreshold(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = parseInt(env[EXPLORATION_STEPS_ENV] ?? '', 10);
-  return Number.isNaN(raw) ? DEFAULT_EXPLORATION_STEPS : Math.max(0, raw);
+  const raw = (env[EXPLORATION_STEPS_ENV] ?? '').trim();
+  if (!/^-?\d+$/.test(raw)) return DEFAULT_EXPLORATION_STEPS;
+  return Math.max(0, Number(raw));
 }
 
-/** Read steps the window must hold before the steer: two thirds of the threshold. */
-export function explorationReadFloor(threshold: number): number {
-  return Math.ceil((threshold * 2) / 3);
+/** Read steps needed among `steps` tool steps before the steer: two thirds of them. */
+export function explorationReadFloor(steps: number): number {
+  return Math.ceil((steps * 2) / 3);
 }
 
 /** Tool steps allowed after the steer before the stop: a third of the threshold, at least one. */
@@ -285,7 +286,7 @@ export function decideExploration(c: ExplorationCheck): ExplorationAction {
   if (!c.enabled || c.threshold <= 0 || attemptedWorkspaceMutation(c.toolsUsed)) return 'none';
   const steps = c.toolsUsed.length;
   if (c.steeredAtStep === null) {
-    return steps >= c.threshold && countExplorationReads(c.toolsUsed) >= explorationReadFloor(c.threshold) ? 'steer' : 'none';
+    return steps >= c.threshold && countExplorationReads(c.toolsUsed) >= explorationReadFloor(steps) ? 'steer' : 'none';
   }
   return steps - c.steeredAtStep >= explorationGrace(c.threshold) ? 'stop' : 'none';
 }
