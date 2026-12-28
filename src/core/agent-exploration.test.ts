@@ -142,11 +142,13 @@ test('a worktree change the classifier missed disarms the guard for the rest of 
   let reads = 0;
   vi.spyOn(readFileTool, 'execute').mockImplementation(async (args, ctx) => {
     // The 3rd read stands in for a shell heredoc write no tool classifier sees.
+    // The 7th read reverts it: the guard stays off, as after any first change.
     if (++reads === 3) writeFileSync(join(root, 'b.ts'), 'export const b = 2;\n');
+    if (reads === 7) rmSync(join(root, 'b.ts'));
     return realRead(args, ctx);
   });
   let calls = 0;
-  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => ++calls <= 12 ? read() : { content: 'The change is in place.' });
+  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => ++calls <= 12 ? read() : { content: 'No changes are required: the reverted file was a scratch copy.' });
   const result = await a.run('Fix the bug in a.ts');
   assert.equal(calls, 13);
   assert.equal(steers(result).length, 0);
