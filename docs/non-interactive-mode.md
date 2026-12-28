@@ -667,6 +667,14 @@ In unattended runs (`-y` / `--permissions unlimited`), a prompt that requests wo
 - **Scope:** only mutation-scoped prompts in unattended mode. Interactive sessions and read-only prompts (summarize, explain, list) complete without re-prompting.
 - **Embedded tool-call recovery:** models routed through non-OpenAI-protocol shims (devin/swe-2-class gateways, llama.cpp, Anthropic-style adapters) may deliver invocations as `tool_call`/`invoke`/`function*` markup inside `content` — or as non-canonical wire shapes (non-array/index-less `tool_calls`, legacy `function_call`, `tool_use` content parts). The provider normalizes those payloads and the agent recovers markup calls, so they count as real mutations instead of ending the turn empty (#533).
 
+## Exploration Guard
+
+In the same unattended, mutation-scoped runs, a model can keep calling read tools without ever attempting a change. It trips neither the livelock guard (it does call tools) nor the zero-mutation guard (its turn never ends), and it exhausts `--max-steps` (os-santiago/ai-sdlc#1845). The exploration guard bounds that:
+
+- **Steer once:** after `SC_EXPLORATION_STEPS` tool steps (default `24`; `0` disables) with no workspace-mutating call and at least two thirds of them reads, one steer is appended to the last tool result (so the role sequence holds): make the change, or end the turn stating that no change is required, with evidence.
+- **Stop:** if a third of the threshold more tool steps (default `8`) pass still without a mutating call and the git worktree is unchanged, the run ends with `Error: [SC_EXPLORATION_BUDGET] …` and exit `23`. The audit log records `{"type":"guard","guard":"exploration","action":"steer"|"stop","steps","reads"}`; the run summary v2 reports `exitKind: "livelock"` (schema unchanged).
+- **Scope:** only exploration before the first change. Any mutating attempt, even a failed edit, turns the guard off for the rest of the run; planner/reviewer phases, interactive sessions and read-only prompts are never guarded. Budgets (`--max-steps`, `--max-seconds`, tokens) are checked first, as before.
+
 ## Unattended Git Guard
 
 In unattended runs (`-y` / `--permissions unlimited`) the dedicated `git` tool owns repo state: `run_shell` refuses git-mutating commands (`git checkout --`, `git restore`, `git reset --hard`, `git clean -f`, `git stash`, `git commit`, `git push`, `git pull`, `git rebase`, `git merge`, `git switch`, …) with a refusal routed back to the model. This prevents the model from silently reverting its own edits — e.g. interpreting "do not commit" as `git checkout -- .` — and keeps all repo-state operations on the audited `git` tool (`status`/`diff`/`log`/`show`/`branch`/`add`/`commit`/`format`).

@@ -23,7 +23,18 @@ import {
   MAX_HARMONY_REPROMPTS,
   buildHarmonyReprompt,
   buildHarmonyError,
+  DEFAULT_EXPLORATION_STEPS,
+  EXPLORATION_STEPS_ENV,
+  resolveExplorationThreshold,
+  explorationReadFloor,
+  explorationGrace,
+  countExplorationReads,
+  attemptedWorkspaceMutation,
+  decideExploration,
+  buildExplorationSteer,
+  ExplorationBudgetError,
 } from './guards.js';
+import { classifyError, EXIT_CODES } from '../../utils/exit-codes.js';
 import type { ToolUseRecord } from './tool-execution.js';
 
 // --- Empty-response guard ---------------------------------------------------
@@ -240,4 +251,86 @@ test('buildHarmonyError explains the provider format incompatibility', () => {
   assert.match(err.message, /Harmony markup tool calls inside content 3 times/);
   assert.match(err.message, /format incompatibility/);
   assert.match(err.message, /stream: false/);
+});
+// --- Exploration guard (ai-sdlc#1845) ---------------------------------------
+
+
+const reads = (n: number): ToolUseRecord[] => Array.from({ length: n }, (_, i) => ({ name: 'read_file', success: true, args: { path: `f${i}.ts` } }));
+const shells = (n: number): ToolUseRecord[] => Array.from({ length: n }, () => ({ name: 'run_shell', success: true, args: { command: 'ls' } }));
+
+test('resolveExplorationThreshold: default, override, 0 disables, invalid falls back, negative clamps', () => {
+  assert.equal(DEFAULT_EXPLORATION_STEPS, 24);
+  assert.equal(EXPLORATION_STEPS_ENV, 'SC_EXPLORATION_STEPS');
+  assert.equal(resolveExplorationThreshold({}), 24);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: '30' }), 30);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: '0' }), 0);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: 'many' }), 24);
+  assert.equal(resolveExplorationThreshold({ SC_EXPLORATION_STEPS: '-4' }), 0);
+});
+
+test('exploration read floor is two thirds and grace a third (at least 1) of the threshold', () => {
+  assert.equal(explorationReadFloor(24), 16);
+  assert.equal(explorationReadFloor(10), 7);
+  assert.equal(explorationGrace(24), 8);
+  assert.equal(explorationGrace(10), 4);
+  assert.equal(explorationGrace(1), 1);
+});
+
+test('countExplorationReads counts only read-class tools', () => {
+  const used: ToolUseRecord[] = [
+    { name: 'read_file', success: true }, { name: 'list_dir', success: true }, { name: 'search_text', success: true },
+    { name: 'code_query', success: true }, { name: 'repo_probe', success: true }, { name: 'run_shell', success: true, args: { command: 'ls' } },
+    { name: 'git', success: true, args: { operation: 'status' } }, { name: 'read_file', success: false },
+  ];
+  assert.equal(countExplorationReads(used), 6);
+});
+
+test('attemptedWorkspaceMutation counts failed and refused writes but not memory_write', () => {
+  assert.equal(attemptedWorkspaceMutation(reads(3)), false);
+  assert.equal(attemptedWorkspaceMutation([...reads(3), { name: 'edit_file', success: false, error: 'old text not found', args: { path: 'a' } }]), true);
+  assert.equal(attemptedWorkspaceMutation([{ name: 'memory_write', success: true, args: { key: 'k' } }]), false);
+  assert.equal(attemptedWorkspaceMutation([{ name: 'run_shell', success: true, args: { command: "sed -i 's/a/b/' x.ts" } }]), true);
+});
+
+test('decideExploration steers exactly at the threshold with enough reads', () => {
+  const base = { enabled: true, threshold: 24, steeredAtStep: null };
+  assert.equal(decideExploration({ ...base, toolsUsed: reads(23) }), 'none');
+  assert.equal(decideExploration({ ...base, toolsUsed: reads(24) }), 'steer');
+  // 16 reads + 8 shell steps: the floor holds; 15 reads + 9 shell steps: not exploration.
+  assert.equal(decideExploration({ ...base, toolsUsed: [...reads(16), ...shells(8)] }), 'steer');
+  assert.equal(decideExploration({ ...base, toolsUsed: [...reads(15), ...shells(9)] }), 'none');
+});
+
+test('decideExploration stops only after the grace following the steer', () => {
+  const base = { enabled: true, threshold: 24, steeredAtStep: 24 };
+  assert.equal(decideExploration({ ...base, toolsUsed: reads(31) }), 'none');
+  assert.equal(decideExploration({ ...base, toolsUsed: reads(32) }), 'stop');
+  // After the steer, the read floor no longer matters: no change is what counts.
+  assert.equal(decideExploration({ ...base, toolsUsed: [...reads(24), ...shells(8)] }), 'stop');
+});
+
+test('decideExploration is off when disabled, at threshold 0, or after any mutating attempt', () => {
+  assert.equal(decideExploration({ enabled: false, threshold: 24, steeredAtStep: null, toolsUsed: reads(40) }), 'none');
+  assert.equal(decideExploration({ enabled: true, threshold: 0, steeredAtStep: null, toolsUsed: reads(40) }), 'none');
+  const edited: ToolUseRecord[] = [{ name: 'write_file', success: true, args: { path: 'a', content: 'x' } }, ...reads(40)];
+  assert.equal(decideExploration({ enabled: true, threshold: 24, steeredAtStep: null, toolsUsed: edited }), 'none');
+  assert.equal(decideExploration({ enabled: true, threshold: 24, steeredAtStep: 24, toolsUsed: edited }), 'none');
+});
+
+test('buildExplorationSteer names the counts, the two ways out and the stop', () => {
+  const steer = buildExplorationSteer(24, 20, 8);
+  assert.match(steer, /^\n\n\[EXPLORATION — 24 tool steps, 20 reads, 0 changes\]/);
+  assert.match(steer, /Make the change now with edit_file or write_file/);
+  assert.match(steer, /no changes are required/);
+  assert.match(steer, /next 8 tool steps/);
+  assert.match(steer, /exploration budget/);
+});
+
+test('ExplorationBudgetError is a loop abort (exit 23) by declaration and by marker', () => {
+  const err = new ExplorationBudgetError(32, 28);
+  assert.match(err.message, /^\[SC_EXPLORATION_BUDGET\] Model used 32 tool steps \(28 reads\)/);
+  assert.equal(err.exitCode, EXIT_CODES.LOOP_ABORT);
+  assert.equal(classifyError(err), EXIT_CODES.LOOP_ABORT);
+  // A wrapper that keeps only the message still maps to 23.
+  assert.equal(classifyError(new Error(err.message)), EXIT_CODES.LOOP_ABORT);
 });

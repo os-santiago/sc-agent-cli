@@ -1,4 +1,5 @@
 import { isWorkspaceMutatingToolCall, expectsWorkspaceMutation, declaresNoChangesNeeded } from '../../utils/mutation-detector.js';
+import { EXIT_CODES } from '../../utils/exit-codes.js';
 import type { ToolUseRecord } from './tool-execution.js';
 
 /**
@@ -220,6 +221,95 @@ export function buildZeroMutationReprompt(used: number, budget: number, iteratio
     `The task requires modifying the workspace. Do NOT describe or paste the fix in prose — apply it now using the tools. ` +
     `If the task is genuinely read-only, or the requested change is already present, state explicitly that no changes are required and explain why.`
   );
+}
+
+// ---------------------------------------------------------------------------
+// Exploration guard (ai-sdlc#1845): an unattended, mutation-scoped run that
+// keeps calling read tools without ever attempting a change trips neither
+// the livelock guard (it does call tools) nor the zero-mutation guard (its
+// turn never ends), so it burns the whole step budget. After `threshold`
+// tool steps with no workspace-mutating call and enough reads, the run is
+// steered once; if `explorationGrace(threshold)` more steps pass still
+// without one, it stops with [SC_EXPLORATION_BUDGET] (exit 23). Counts only,
+// never model prose. Only exploration before the first change counts: once a
+// mutating call was attempted the guard is off for the rest of the run.
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_EXPLORATION_STEPS = 24;
+export const EXPLORATION_STEPS_ENV = 'SC_EXPLORATION_STEPS';
+
+/** Tools that only read the workspace. */
+export const EXPLORATION_READ_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'search_text', 'code_query', 'repo_probe']);
+
+/**
+ * Tool-step threshold of the exploration guard. Env override follows the
+ * SC_ZERO_MUTATION_REPROMPTS convention: invalid values fall back to the
+ * default, 0 disables the guard.
+ */
+export function resolveExplorationThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = parseInt(env[EXPLORATION_STEPS_ENV] ?? '', 10);
+  return Number.isNaN(raw) ? DEFAULT_EXPLORATION_STEPS : Math.max(0, raw);
+}
+
+/** Read steps the window must hold before the steer: two thirds of the threshold. */
+export function explorationReadFloor(threshold: number): number {
+  return Math.ceil((threshold * 2) / 3);
+}
+
+/** Tool steps allowed after the steer before the stop: a third of the threshold, at least one. */
+export function explorationGrace(threshold: number): number {
+  return Math.max(1, Math.ceil(threshold / 3));
+}
+
+export function countExplorationReads(toolsUsed: ToolUseRecord[]): number {
+  return toolsUsed.reduce((n, t) => n + (EXPLORATION_READ_TOOLS.has(t.name) ? 1 : 0), 0);
+}
+
+/** True once any workspace-mutating call was attempted, whatever its outcome. */
+export function attemptedWorkspaceMutation(toolsUsed: ToolUseRecord[]): boolean {
+  return toolsUsed.some(t => isWorkspaceMutatingToolCall(t.name, t.args));
+}
+
+export type ExplorationAction = 'none' | 'steer' | 'stop';
+
+export interface ExplorationCheck {
+  /** unattended run, guards not suppressed, mutation-scoped prompt. */
+  enabled: boolean;
+  threshold: number;
+  toolsUsed: ToolUseRecord[];
+  /** toolsUsed.length when the steer was sent, null before. */
+  steeredAtStep: number | null;
+}
+
+export function decideExploration(c: ExplorationCheck): ExplorationAction {
+  if (!c.enabled || c.threshold <= 0 || attemptedWorkspaceMutation(c.toolsUsed)) return 'none';
+  const steps = c.toolsUsed.length;
+  if (c.steeredAtStep === null) {
+    return steps >= c.threshold && countExplorationReads(c.toolsUsed) >= explorationReadFloor(c.threshold) ? 'steer' : 'none';
+  }
+  return steps - c.steeredAtStep >= explorationGrace(c.threshold) ? 'stop' : 'none';
+}
+
+export function buildExplorationSteer(steps: number, reads: number, grace: number): string {
+  return (
+    `\n\n[EXPLORATION — ${steps} tool steps, ${reads} reads, 0 changes] ` +
+    `You have read enough to act. Make the change now with edit_file or write_file. ` +
+    `Do not re-read files you already read. ` +
+    `If no change is needed, end your turn stating that no changes are required and cite the file and line that show it. ` +
+    `If neither happens within the next ${grace} tool steps, the run stops (exploration budget).`
+  );
+}
+
+/** The exploration stop: a loop abort (exit 23) with its own marker. */
+export class ExplorationBudgetError extends Error {
+  readonly exitCode = EXIT_CODES.LOOP_ABORT;
+  constructor(readonly steps: number, readonly reads: number) {
+    super(
+      `[SC_EXPLORATION_BUDGET] Model used ${steps} tool steps (${reads} reads) without changing the workspace, ` +
+      `including the steps after it was told to act — stopping run (exploration budget).`
+    );
+    this.name = 'ExplorationBudgetError';
+  }
 }
 
 // ---------------------------------------------------------------------------

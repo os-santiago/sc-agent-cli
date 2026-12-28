@@ -23,6 +23,7 @@ import { resolveThrottleConfig } from '../utils/throttle.js';
 import {
   getWorkspaceGitState,
   hasWorktreeChanges,
+  expectsWorkspaceMutation,
 } from '../utils/mutation-detector.js';
 import { redactSecrets, redactDeep, registerConfigSecrets } from '../utils/secret-redaction.js';
 import { DEFAULT_SYSTEM_PROMPT } from './agent/system-prompt.js';
@@ -63,6 +64,12 @@ import {
   countWorkspaceMutations,
   shouldRepromptZeroMutation,
   buildZeroMutationReprompt,
+  resolveExplorationThreshold,
+  decideExploration,
+  countExplorationReads,
+  explorationGrace,
+  buildExplorationSteer,
+  ExplorationBudgetError,
 } from './agent/guards.js';
 import { maybeAutoSaveCheckpoint } from './agent/checkpointing.js';
 import { classifyRunOutcome, summarizeRunOutcome } from './agent/run-outcome.js';
@@ -378,6 +385,12 @@ export class Agent {
     // heredoc write the command classifier missed).
     const runGitStateBefore = unattendedRun ? getWorkspaceGitState(this.options.workspaceRoot) : null;
     const toolsUsed: ToolUseRecord[] = [];
+    // Exploration guard (ai-sdlc#1845): steer a read-only loop once, then
+    // stop it with a named reason instead of burning the step budget.
+    const explorationThreshold = resolveExplorationThreshold();
+    const explorationEnabled = unattendedRun && !suppressGuards && expectsWorkspaceMutation(userMessage);
+    let explorationSteeredAt: number | null = null;
+    let explorationDisarmed = false;
 
     // Reset first chunk flag for new run
     this.isFirstChunk = true;
@@ -758,6 +771,37 @@ export class Agent {
           messages.push(result);
         }
         accumulateToolOutputSpend(this._contextBudgetReport, toolOutRequested, toolOutInjected);
+
+        // Exploration guard (ai-sdlc#1845). The steer rides on the last tool
+        // result (like the synthesis nudge) so the strict role sequence holds.
+        const exploration = explorationDisarmed ? 'none' : decideExploration({
+          enabled: explorationEnabled,
+          threshold: explorationThreshold,
+          toolsUsed,
+          steeredAtStep: explorationSteeredAt,
+        });
+        if (exploration !== 'none') {
+          const steps = toolsUsed.length;
+          const reads = countExplorationReads(toolsUsed);
+          // A change made through a path the classifier misses (a shell
+          // heredoc) is progress: the guard is off for the rest of the run.
+          if (hasWorktreeChanges(runGitStateBefore, getWorkspaceGitState(this.options.workspaceRoot))) {
+            explorationDisarmed = true;
+          } else if (exploration === 'steer') {
+            explorationSteeredAt = steps;
+            const last = messages[messages.length - 1];
+            if (last && last.role === 'tool') {
+              last.content += buildExplorationSteer(steps, reads, explorationGrace(explorationThreshold));
+            }
+            this.auditRun.guard(iterations, 'exploration', 'steer', steps, reads);
+            if (!this.options.quiet) {
+              this.log(chalk.yellow(`\n  │ 🧭 ${steps} tool steps, ${reads} reads, no change — steering to act (exploration guard)...`));
+            }
+          } else {
+            this.auditRun.guard(iterations, 'exploration', 'stop', steps, reads);
+            throw new ExplorationBudgetError(steps, reads);
+          }
+        }
 
         // Summary for multiple tools
         if (isMultiple) {
