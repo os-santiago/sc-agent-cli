@@ -224,40 +224,46 @@ export function buildZeroMutationReprompt(used: number, budget: number, iteratio
 }
 
 // ---------------------------------------------------------------------------
-// Exploration guard (ai-sdlc#1845): an unattended, mutation-scoped run that
-// keeps calling read tools without ever attempting a change trips neither
-// the livelock guard (it does call tools) nor the zero-mutation guard (its
-// turn never ends), so it burns the whole step budget. After `threshold`
-// tool steps with no workspace-mutating call and enough reads, the run is
-// steered once; if `explorationGrace(threshold)` more steps pass still
-// without one, it stops with [SC_EXPLORATION_BUDGET] (exit 23). Counts only,
-// never model prose. Only exploration before the first change counts: once a
-// mutating call was attempted the guard is off for the rest of the run.
+// Exploration guard (ai-sdlc#1845), opt-in: an unattended, mutation-scoped
+// run that keeps calling read tools without ever attempting a change trips
+// neither the livelock guard (it does call tools) nor the zero-mutation guard
+// (its turn never ends), so it burns the whole step budget. With
+// SC_EXPLORATION_TURNS=K, after K model turns that called tools, with no
+// workspace-mutating call and two thirds of the tool calls reads, the run is
+// steered once; if `explorationGrace(K)` more tool-calling turns pass still
+// without one, it stops with [SC_EXPLORATION_BUDGET] (exit 23). Turns, not
+// tool calls, are counted, so a model that batches parallel reads is not
+// stopped sooner. Counts only, never model prose. Only exploration before the
+// first change counts: once a mutating call was attempted the guard is off.
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_EXPLORATION_STEPS = 24;
-export const EXPLORATION_STEPS_ENV = 'SC_EXPLORATION_STEPS';
-
-/** Tools that only read the workspace. */
-export const EXPLORATION_READ_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'search_text', 'code_query', 'repo_probe']);
+/** Off by default until a regression battery shows no loss on delivering models. */
+export const DEFAULT_EXPLORATION_TURNS = 0;
+export const EXPLORATION_TURNS_ENV = 'SC_EXPLORATION_TURNS';
 
 /**
- * Tool-step threshold of the exploration guard. Only a whole integer string
- * is read ("0abc", "0.5" and "1e2" are invalid, not 0 or 1): invalid values
- * fall back to the default, 0 disables the guard, negatives clamp to 0.
+ * Read-only tools, aligned with the ai-sdlc step trace's read classes
+ * (read, list, search, query): repo_probe is not counted as a read.
+ */
+export const EXPLORATION_READ_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'search_text', 'code_query']);
+
+/**
+ * Tool-calling turn threshold of the exploration guard. Only a whole integer
+ * string is read; unset, empty or invalid values ("0abc", "0.5", "1e2") keep
+ * the guard off (the default), 0 disables it, negatives clamp to 0.
  */
 export function resolveExplorationThreshold(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = (env[EXPLORATION_STEPS_ENV] ?? '').trim();
-  if (!/^-?\d+$/.test(raw)) return DEFAULT_EXPLORATION_STEPS;
+  const raw = (env[EXPLORATION_TURNS_ENV] ?? '').trim();
+  if (!/^-?\d+$/.test(raw)) return DEFAULT_EXPLORATION_TURNS;
   return Math.max(0, Number(raw));
 }
 
-/** Read steps needed among `steps` tool steps before the steer: two thirds of them. */
-export function explorationReadFloor(steps: number): number {
-  return Math.ceil((steps * 2) / 3);
+/** Read calls needed among `calls` tool calls before the steer: two thirds of them. */
+export function explorationReadFloor(calls: number): number {
+  return Math.ceil((calls * 2) / 3);
 }
 
-/** Tool steps allowed after the steer before the stop: a third of the threshold, at least one. */
+/** Tool-calling turns allowed after the steer before the stop: a third of the threshold, at least one. */
 export function explorationGrace(threshold: number): number {
   return Math.max(1, Math.ceil(threshold / 3));
 }
@@ -274,40 +280,42 @@ export function attemptedWorkspaceMutation(toolsUsed: ToolUseRecord[]): boolean 
 export type ExplorationAction = 'none' | 'steer' | 'stop';
 
 export interface ExplorationCheck {
-  /** unattended run, guards not suppressed, mutation-scoped prompt. */
+  /** unattended run, guards not suppressed, mutation-scoped prompt, usable worktree baseline. */
   enabled: boolean;
   threshold: number;
   toolsUsed: ToolUseRecord[];
-  /** toolsUsed.length when the steer was sent, null before. */
-  steeredAtStep: number | null;
+  /** Model turns that called tools so far. */
+  turns: number;
+  /** `turns` when the steer was sent, null before. */
+  steeredAtTurn: number | null;
 }
 
 export function decideExploration(c: ExplorationCheck): ExplorationAction {
   if (!c.enabled || c.threshold <= 0 || attemptedWorkspaceMutation(c.toolsUsed)) return 'none';
-  const steps = c.toolsUsed.length;
-  if (c.steeredAtStep === null) {
-    return steps >= c.threshold && countExplorationReads(c.toolsUsed) >= explorationReadFloor(steps) ? 'steer' : 'none';
+  if (c.steeredAtTurn === null) {
+    return c.turns >= c.threshold && countExplorationReads(c.toolsUsed) >= explorationReadFloor(c.toolsUsed.length) ? 'steer' : 'none';
   }
-  return steps - c.steeredAtStep >= explorationGrace(c.threshold) ? 'stop' : 'none';
+  return c.turns - c.steeredAtTurn >= explorationGrace(c.threshold) ? 'stop' : 'none';
 }
 
-export function buildExplorationSteer(steps: number, reads: number, grace: number): string {
+export function buildExplorationSteer(turns: number, reads: number, grace: number): string {
   return (
-    `\n\n[EXPLORATION — ${steps} tool steps, ${reads} reads, 0 changes] ` +
-    `You have read enough to act. Make the change now with edit_file or write_file. ` +
-    `Do not re-read files you already read. ` +
+    `\n\n[EXPLORATION — ${turns} tool turns, ${reads} reads, 0 changes] ` +
+    `You have explored enough to act. Make the change now with edit_file or write_file. ` +
+    `Earlier tool results may have been shortened to save context: if you need the exact current text for an edit, ` +
+    `re-read only the region you will change (read_file with offset/limit), not whole files. ` +
     `If no change is needed, end your turn stating that no changes are required and cite the file and line that show it. ` +
-    `If neither happens within the next ${grace} tool steps, the run stops (exploration budget).`
+    `If neither happens within the next ${grace} tool turns, the run stops (exploration budget).`
   );
 }
 
 /** The exploration stop: a loop abort (exit 23) with its own marker. */
 export class ExplorationBudgetError extends Error {
   readonly exitCode = EXIT_CODES.LOOP_ABORT;
-  constructor(readonly steps: number, readonly reads: number) {
+  constructor(readonly turns: number, readonly reads: number) {
     super(
-      `[SC_EXPLORATION_BUDGET] Model used ${steps} tool steps (${reads} reads) without changing the workspace, ` +
-      `including the steps after it was told to act — stopping run (exploration budget).`
+      `[SC_EXPLORATION_BUDGET] Model used ${turns} tool turns (${reads} reads) without changing the workspace, ` +
+      `including the turns after it was told to act — stopping run (exploration budget).`
     );
     this.name = 'ExplorationBudgetError';
   }

@@ -669,12 +669,13 @@ In unattended runs (`-y` / `--permissions unlimited`), a prompt that requests wo
 
 ## Exploration Guard
 
-In the same unattended, mutation-scoped runs, a model can keep calling read tools without ever attempting a change. It trips neither the livelock guard (it does call tools) nor the zero-mutation guard (its turn never ends), and it exhausts `--max-steps` (os-santiago/ai-sdlc#1845). The exploration guard bounds that:
+In the same unattended, mutation-scoped runs, a model can keep calling read tools without ever attempting a change. It trips neither the livelock guard (it does call tools) nor the zero-mutation guard (its turn never ends), and it exhausts `--max-steps` (os-santiago/ai-sdlc#1845). The opt-in exploration guard bounds that:
 
-- **Steer once:** after `SC_EXPLORATION_STEPS` tool steps (default `24`; `0` disables) with no workspace-mutating call and at least two thirds of the steps run so far reads, one steer is appended to the last tool result (so the role sequence holds): make the change, or end the turn stating that no change is required, with evidence.
-- **Worktree:** after every tool batch, while the guard is armed, a content fingerprint of the worktree (HEAD, status, tracked diff, untracked file sizes and times) is compared with the run's start; any difference, even a rewrite of an already modified file or one reverted later, disarms the guard for good.
-- **Stop:** if a third of the threshold more tool steps (default `8`) pass still without a mutating call or a worktree change, and no budget is exhausted by the same batch (budgets win, exit `22`), the run ends with `Error: [SC_EXPLORATION_BUDGET] …` and exit `23`. The audit log records `{"type":"guard","guard":"exploration","action":"steer"|"stop","steps","reads"}`; the run summary v2 reports `exitKind: "livelock"` (schema unchanged).
-- **Scope:** only exploration before the first change. Any mutating attempt, even a failed edit, turns the guard off for the rest of the run; planner/reviewer phases, interactive sessions and read-only prompts are never guarded. Budgets (`--max-steps`, `--max-seconds`, tokens) are checked first, as before.
+- **Opt-in:** off unless `SC_EXPLORATION_TURNS` is set to a positive integer K.
+- **Steer once:** after K model turns that called tools (a batch of parallel calls is one turn) with no workspace-mutating call and at least two thirds of the tool calls reads, one steer is appended to the last tool result (so the role sequence holds): make the change now, re-reading only the region to edit if earlier results were shortened, or end the turn stating that no change is required, with evidence.
+- **Worktree:** after every tool turn, while the guard is armed, a content fingerprint of the worktree (HEAD, status, tracked diff, untracked file sizes and times) is compared with the run's start. Any difference, even a rewrite of an already modified file or one reverted later, disarms the guard for good. Without a usable fingerprint (no git repository, git failing) the guard stays off.
+- **Stop:** if a third of K more tool-calling turns pass still without a mutating call or a worktree change, and no budget is exhausted by the same turn (budgets win, exit `22`), the run ends with `Error: [SC_EXPLORATION_BUDGET] …` and exit `23`. The audit log records `{"type":"guard","guard":"exploration","action":"steer"|"stop","turns","reads"}`; the run summary v2 reports `exitKind: "livelock"` (schema unchanged).
+- **Scope:** only exploration before the first change. Any mutating attempt, even a failed edit, turns the guard off for the rest of the run; planner/reviewer phases, interactive sessions and read-only prompts are never guarded.
 
 ## Unattended Git Guard
 

@@ -29,9 +29,11 @@ export function getWorkspaceGitState(workspaceRoot: string): WorkspaceGitState |
       cwd: workspaceRoot,
       encoding: 'utf-8',
       timeout: 5000,
+      // spawnSync's 1 MiB default fails on large untracked trees (ai-sdlc#1845).
+      maxBuffer: 32 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    if (statusRes.status !== 0) {
+    if (statusRes.error || statusRes.status !== 0) {
       return null;
     }
 

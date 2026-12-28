@@ -30,7 +30,7 @@ Codes apply to headless/batch runs (`sc chat <prompt>`,
 | `20` | `PROVIDER_ERROR` | Provider failure **outside** the failover envelope — e.g. the consecutive-empty-response abort | `Error: …` on stderr |
 | `21` | `AUTH_ERROR` | Auth failure **before the network** — missing/invalid credentials for a known provider host (config validation) | `Error: …` on stderr |
 | `22` | `BUDGET_EXCEEDED` | Execution budget hit — `--max-steps`/`SC_MAX_STEPS`, `--max-seconds`/`SC_MAX_SECONDS`, `--max-total-tokens`/`SC_MAX_TOTAL_TOKENS` | `SC_BUDGET_EXCEEDED <steps\|seconds\|tokens>` |
-| `23` | `LOOP_ABORT` | Agent-loop abort — tool livelock (`--livelock-threshold`, default 3 under `-y`), malformed-args storm, exploration budget (a read-only loop before the first change, `SC_EXPLORATION_STEPS`) | `Error: [SC_LIVELOCK] …` / `Error: [SC_EXPLORATION_BUDGET] …` on stderr |
+| `23` | `LOOP_ABORT` | Agent-loop abort — tool livelock (`--livelock-threshold`, default 3 under `-y`), malformed-args storm, opt-in exploration budget (a read-only loop before the first change, `SC_EXPLORATION_TURNS`) | `Error: [SC_LIVELOCK] …` / `Error: [SC_EXPLORATION_BUDGET] …` on stderr |
 | `24` | `PROVIDER_EXHAUSTED` | Every failover candidate exhausted — any HTTP/transport failure (incl. live `401`/`500`) after retries/cascade | `Error: All provider candidates exhausted …` on stderr |
 | `130` | — | `SIGINT` during a batch run | manifest `exit_reason: "interrupted"` |
 | `143` | — | `SIGTERM` during a batch run (e.g. CI `timeout`) | manifest `exit_reason: "interrupted"` |

@@ -56,8 +56,8 @@ export class RunAudit {
   }
 
   /** A completion guard acted (ai-sdlc#1845): closed names and counts only, no tool name. */
-  guard(iteration: number, guard: 'exploration', action: 'steer' | 'stop', steps: number, reads: number): void {
-    this.audit?.emit({ type: 'guard', iteration, guard, action, steps, reads });
+  guard(iteration: number, guard: 'exploration', action: 'steer' | 'stop', turns: number, reads: number): void {
+    this.audit?.emit({ type: 'guard', iteration, guard, action, turns, reads });
   }
 
   sandboxViolation(rule: string, target: string): void {

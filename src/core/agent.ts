@@ -391,11 +391,14 @@ export class Agent {
     // stop it with a named reason instead of burning the step budget.
     const explorationThreshold = resolveExplorationThreshold();
     const explorationEnabled = unattendedRun && !suppressGuards && expectsWorkspaceMutation(userMessage);
+    let explorationTurns = 0;
     let explorationSteeredAt: number | null = null;
     let explorationDisarmed = false;
     // Content fingerprint at the start: a later difference (a write through
     // a path the classifier misses, even of an already modified file, even if
-    // reverted later) is progress and disarms the guard for good.
+    // reverted later) is progress and disarms the guard for good. Without a
+    // usable fingerprint (no git, git failing) the worktree cannot be watched,
+    // so the guard stays off (fail safe).
     const explorationBaseline = explorationEnabled && explorationThreshold > 0
       ? getWorkspaceFingerprint(this.options.workspaceRoot) : null;
 
@@ -781,28 +784,31 @@ export class Agent {
 
         // Exploration guard (ai-sdlc#1845). The steer rides on the last tool
         // result (like the synthesis nudge) so the strict role sequence holds.
+        explorationTurns++;
         if (!explorationDisarmed && explorationBaseline !== null && !attemptedWorkspaceMutation(toolsUsed)) {
+          // A changed or unreadable worktree disarms the guard for good.
           const now = getWorkspaceFingerprint(this.options.workspaceRoot);
-          if (now !== null && now !== explorationBaseline) explorationDisarmed = true;
+          if (now === null || now !== explorationBaseline) explorationDisarmed = true;
         }
         const exploration = explorationDisarmed ? 'none' : decideExploration({
-          enabled: explorationEnabled,
+          enabled: explorationEnabled && explorationBaseline !== null,
           threshold: explorationThreshold,
           toolsUsed,
-          steeredAtStep: explorationSteeredAt,
+          turns: explorationTurns,
+          steeredAtTurn: explorationSteeredAt,
         });
         if (exploration !== 'none') {
-          const steps = toolsUsed.length;
+          const turns = explorationTurns;
           const reads = countExplorationReads(toolsUsed);
           if (exploration === 'steer') {
-            explorationSteeredAt = steps;
+            explorationSteeredAt = turns;
             const last = messages[messages.length - 1];
             if (last && last.role === 'tool') {
-              last.content += buildExplorationSteer(steps, reads, explorationGrace(explorationThreshold));
+              last.content += buildExplorationSteer(turns, reads, explorationGrace(explorationThreshold));
             }
-            this.auditRun.guard(iterations, 'exploration', 'steer', steps, reads);
+            this.auditRun.guard(iterations, 'exploration', 'steer', turns, reads);
             if (!this.options.quiet) {
-              this.log(chalk.yellow(`\n  │ 🧭 ${steps} tool steps, ${reads} reads, no change — steering to act (exploration guard)...`));
+              this.log(chalk.yellow(`\n  │ 🧭 ${turns} tool turns, ${reads} reads, no change — steering to act (exploration guard)...`));
             }
           } else if (!(
             // Budgets take precedence: an exhausted one ends the run at the
@@ -811,8 +817,8 @@ export class Agent {
             || (this.options.maxTotalTokens && this.tokenTracker.getUsage().totalTokens >= this.options.maxTotalTokens)
             || (this.options.maxSteps && this._toolRunCount >= this.options.maxSteps)
           )) {
-            this.auditRun.guard(iterations, 'exploration', 'stop', steps, reads);
-            throw new ExplorationBudgetError(steps, reads);
+            this.auditRun.guard(iterations, 'exploration', 'stop', turns, reads);
+            throw new ExplorationBudgetError(turns, reads);
           }
         }
 

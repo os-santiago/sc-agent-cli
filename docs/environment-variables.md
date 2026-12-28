@@ -166,15 +166,15 @@ Maximum total time (ms) per provider attempt, including the streamed body.
 
 **Default:** `120000` (120s). Overridden by `model.timeout` in config or `--timeout`. Expiry counts as a retryable transport failure.
 
-### SC_EXPLORATION_STEPS
+### SC_EXPLORATION_TURNS
 
-Tool-step threshold of the exploration guard in unattended runs (`-y` / `--permissions unlimited`) whose prompt requests changes. After this many tool steps with no workspace-mutating call (failed attempts count as attempts) and at least two thirds of them reads (`read_file`, `list_dir`, `search_text`, `code_query`, `repo_probe`), the model is steered once to make the change or declare that no change is required. If a third of the threshold more steps pass still without one, and the git worktree is unchanged, the run stops with `[SC_EXPLORATION_BUDGET]` and exit `23` instead of exhausting the step budget. The guard is off after the first mutating call and in planner/reviewer phases.
+Opt-in exploration guard for unattended runs (`-y` / `--permissions unlimited`) whose prompt requests changes. **Off unless set.** With a value K, after K model turns that called tools (parallel calls in one turn count once), with no workspace-mutating call (failed attempts count as attempts) and at least two thirds of the tool calls reads (`read_file`, `list_dir`, `search_text`, `code_query`), the model is steered once to make the change (re-reading only the region it will edit) or declare that no change is required. If a third of K more tool-calling turns pass still without one, the worktree is unchanged and no budget ran out, the run stops with `[SC_EXPLORATION_BUDGET]` and exit `23`. The guard needs a git worktree it can fingerprint; without one, or if git fails, it stays off. It is off after the first mutating call and in planner/reviewer phases. Only a whole integer is read; anything else keeps it off.
 
-**Default:** `24` (`0` disables the guard; only a whole integer is read, anything else uses the default)
+**Default:** unset (off). `0` also disables it.
 
 ```bash
-# A large repository that needs more reading before its first edit
-export SC_EXPLORATION_STEPS=40
+# Bound read-only exploration of a weaker model
+export SC_EXPLORATION_TURNS=16
 scc chat -yq 'implement issue #446'
 ```
 
