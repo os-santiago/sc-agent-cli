@@ -141,7 +141,8 @@ export function getWorkspaceFingerprint(workspaceRoot: string, exclude: readonly
       const rel = entry.slice(3);
       try {
         const st = statSync(join(top, rel));
-        hash.update(`\0${rel}\0${st.size}\0${st.mtimeMs}`);
+        // ctime too: a rewrite that restores size and mtime still moves ctime.
+        hash.update(`\0${rel}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}`);
       } catch {
         hash.update(`\0${rel}\0gone`);
       }
@@ -158,28 +159,70 @@ export const IGNORED_SCAN_LIMIT = 200_000;
 export const ignoredScan = { limit: IGNORED_SCAN_LIMIT };
 
 /**
+ * Canonical absolute paths git ignores in the workspace (`git ls-files
+ * --others --ignored --directory --full-name`; wholly ignored directories
+ * come collapsed to one entry), or null when git fails.
+ */
+function listIgnoredPaths(workspaceRoot: string): string[] | null {
+  const top = gitTopLevel(workspaceRoot);
+  if (!top) return null;
+  // --full-name: root-relative even when scc runs from a subdirectory.
+  const listed = gitBytes(workspaceRoot, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--full-name', '--', ':(top)']);
+  if (!listed) return null;
+  return listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel.replace(/\/$/, '')));
+}
+
+/**
+ * Directories that hold ignored entries (ai-sdlc#1845). Taken at the start
+ * of a run and passed to {@link ignoredChangedSince}: once an ignored file
+ * is removed git no longer lists it, but its directory's mtime records the
+ * removal. Null when git fails.
+ */
+export function ignoredParentDirs(workspaceRoot: string): string[] | null {
+  try {
+    const paths = listIgnoredPaths(workspaceRoot);
+    return paths ? [...new Set(paths.map(p => dirname(p)))] : null;
+  } catch {
+    return null;
+  }
+}
+
+const isMissing = (err: unknown) => (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+
+/**
  * Whether anything under the paths git ignores was created, written or
  * removed at or after `sinceMs` (ai-sdlc#1845): neither the status nor the
  * diff shows ignored files, so a shell write to `dist/` would otherwise go
- * unseen. Walks the ignored entries (`git ls-files --others --ignored
- * --directory`), comparing each file's and directory's mtime and ctime; a
- * directory's mtime covers entries created or removed in it. Skips paths in
- * `exclude`. Returns null (unknown) when git fails or the walk exceeds
- * `limit` entries ({@link IGNORED_SCAN_LIMIT} by default).
+ * unseen. Compares the mtime and ctime of the directories holding ignored
+ * entries (now, and `watchDirs` from the start of the run, so removals
+ * count), then walks the ignored entries. Skips paths in `exclude`. Returns
+ * null (unknown) when git fails, a path cannot be inspected for a reason
+ * other than being gone, or the walk exceeds `limit` entries
+ * ({@link IGNORED_SCAN_LIMIT} by default).
  */
 export function ignoredChangedSince(
   workspaceRoot: string,
   sinceMs: number,
   exclude: readonly string[] = [],
   limit: number = ignoredScan.limit,
+  watchDirs: readonly string[] = [],
 ): boolean | null {
   try {
-    const top = gitTopLevel(workspaceRoot);
-    if (!top) return null;
-    const listed = gitBytes(workspaceRoot, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', ':(top)']);
-    if (!listed) return null;
+    const paths = listIgnoredPaths(workspaceRoot);
+    if (!paths) return null;
+    const changed = (st: { mtimeMs: number; ctimeMs: number }) => st.mtimeMs >= sinceMs || st.ctimeMs >= sinceMs;
+    for (const dir of new Set([...watchDirs, ...paths.map(p => dirname(p))])) {
+      let st;
+      try {
+        st = lstatSync(dir);
+      } catch (err) {
+        if (isMissing(err)) return true; // the directory itself was removed
+        return null;
+      }
+      if (changed(st)) return true;
+    }
     const skip = new Set(exclude.map(canonicalPath));
-    const stack = listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel.replace(/\/$/, '')));
+    const stack = [...paths];
     let seen = 0;
     while (stack.length > 0) {
       const path = stack.pop()!;
@@ -188,12 +231,20 @@ export function ignoredChangedSince(
       let st;
       try {
         st = lstatSync(path);
-      } catch {
-        continue; // removed: its directory's mtime records that
+      } catch (err) {
+        if (isMissing(err)) continue; // removed: its directory's mtime records that
+        return null;
       }
-      if (st.mtimeMs >= sinceMs || st.ctimeMs >= sinceMs) return true;
+      if (changed(st)) return true;
       if (st.isDirectory()) {
-        for (const name of readdirSync(path)) stack.push(join(path, name));
+        let names: string[];
+        try {
+          names = readdirSync(path);
+        } catch (err) {
+          if (isMissing(err)) continue;
+          return null;
+        }
+        for (const name of names) stack.push(join(path, name));
       }
     }
     return false;

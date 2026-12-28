@@ -353,6 +353,8 @@ test('requestsReadOnly: explicit read-only requests and explanation openers, not
     'Audit this module in read-only mode.',
     'Investigate the failure; no code changes.',
     'how would you fix the parser?',
+    'Find the bug and report how to fix it; do not alter any files.',
+    "Fix nothing yet: don't make any changes, just list the failing cases.",
   ]) assert.equal(requestsReadOnly(p), true, p);
   for (const p of [
     'Fix the bug in a.ts',

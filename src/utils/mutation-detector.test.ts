@@ -1,6 +1,6 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, statSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -12,6 +12,7 @@ import {
   getWorkspaceGitState,
   getWorkspaceFingerprint,
   ignoredChangedSince,
+  ignoredParentDirs,
   hasWorktreeChanges,
   detectSessionMutations,
   expectsWorkspaceMutation,
@@ -459,4 +460,79 @@ test('exclusions match when the workspace is reached through a symlink (macOS /v
     rmSync(holder, { recursive: true, force: true });
     rmSync(real, { recursive: true, force: true });
   }
+});
+
+const tick = async (ms = 20) => {
+  const until = Date.now() + ms;
+  while (Date.now() < until) await new Promise(r => setTimeout(r, 5));
+};
+
+test('ignoredChangedSince: a removed ignored file at the root or in a partly ignored directory is seen through the start-of-run directories', async () => {
+  const root = committedRepo();
+  try {
+    writeFileSync(join(root, '.gitignore'), 'dist/\n*.log\n');
+    mkdirSync(join(root, 'sub'));
+    writeFileSync(join(root, 'sub', 'keep.ts'), 'k\n');
+    spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.'], { cwd: root });
+    spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'more'], { cwd: root });
+    writeFileSync(join(root, 'top.log'), 'x\n');
+    writeFileSync(join(root, 'sub', 'x.log'), 'x\n');
+    const dirs = ignoredParentDirs(root);
+    assert.ok(dirs && dirs.length === 2, String(dirs));
+    await tick();
+    const since = Date.now();
+    await tick();
+    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), false);
+    rmSync(join(root, 'sub', 'x.log'));
+    assert.equal(ignoredChangedSince(root, since), false, 'git no longer lists it: invisible without the start-of-run dirs');
+    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('ignoredChangedSince: works from a subdirectory of the repository', async () => {
+  const root = committedRepo();
+  try {
+    mkdirSync(join(root, 'src'));
+    mkdirSync(join(root, 'dist'));
+    writeFileSync(join(root, 'dist', 'old.js'), 'old\n');
+    await tick();
+    const since = Date.now();
+    await tick();
+    const sub = join(root, 'src');
+    assert.equal(ignoredChangedSince(sub, since), false);
+    writeFileSync(join(root, 'dist', 'old.js'), 'new\n');
+    assert.equal(ignoredChangedSince(sub, since), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('ignoredChangedSince: an entry that cannot be inspected is unknown, not unchanged', async (ctx) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) ctx.skip(); // no POSIX modes / root bypasses them
+  const root = committedRepo();
+  try {
+    mkdirSync(join(root, 'dist'));
+    writeFileSync(join(root, 'dist', 'a.js'), 'a\n');
+    chmodSync(join(root, 'dist'), 0o600); // readable listing, entries cannot be stat'ed
+    await tick();
+    const since = Date.now();
+    await tick();
+    assert.equal(ignoredChangedSince(root, since), null);
+  } finally {
+    chmodSync(join(root, 'dist'), 0o700);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('getWorkspaceFingerprint: a same-size rewrite of an untracked file with its mtime restored still changes it', async () => {
+  const root = committedRepo();
+  try {
+    const file = join(root, 'notes.txt');
+    writeFileSync(file, 'aaaa\n');
+    utimesSync(file, 1_700_000_000, 1_700_000_000); // a whole second, restorable exactly
+    const base = getWorkspaceFingerprint(root);
+    await tick();
+    writeFileSync(file, 'bbbb\n');
+    utimesSync(file, 1_700_000_000, 1_700_000_000);
+    assert.equal(statSync(file).mtimeMs, 1_700_000_000_000);
+    assert.notEqual(getWorkspaceFingerprint(root), base);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

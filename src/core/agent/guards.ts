@@ -275,7 +275,8 @@ export function explorationGrace(threshold: number): number {
  * prompt forbids changes or opens by asking for an explanation or analysis.
  */
 const READ_ONLY_REQUEST_PATTERN = new RegExp([
-  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|commit|committing)\b`,
+  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|commit|committing|alter|altering|update|updating|delete|deleting|remove|removing|create|creating|rewrite|rewriting|patch|patching|apply|applying|push|pushing)\b`,
+  String.raw`\b(?:do\s+not|don'?t|never)\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
   String.raw`\bread[-\s]only\b`,
   String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,

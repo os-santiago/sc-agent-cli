@@ -324,3 +324,33 @@ test('fail safe: an ignored-path walk that cannot finish disarms the guard', asy
   assert.equal(calls, 13);
   assert.equal(steers(result).length, 0);
 });
+
+test('an audit log created inside an ignored directory during the run is not progress', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  writeFileSync(join(root, '.gitignore'), 'logs/\n');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.gitignore'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'ignore'], { cwd: root, stdio: 'ignore' });
+  mkdirSync(join(root, 'logs'));
+  writeFileSync(join(root, 'logs', 'other.txt'), 'x\n'); // logs/ holds an ignored entry
+  const auditLog = join(root, 'logs', 'audit.jsonl'); // not created yet
+  const a = agent(root, { auditLog });
+  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => read());
+  const err = await a.run('Fix the bug in a.ts').then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof ExplorationBudgetError, String(err));
+});
+
+test('removing an ignored file that git then stops listing disarms the guard', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  const root = workspace();
+  writeFileSync(join(root, '.gitignore'), '*.log\n');
+  mkdirSync(join(root, 'sub'));
+  writeFileSync(join(root, 'sub', 'keep.ts'), 'k\n');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'more'], { cwd: root, stdio: 'ignore' });
+  writeFileSync(join(root, 'sub', 'x.log'), 'x\n');
+  const { result, calls } = await readLoop(agent(root), 12, n => { if (n === 3) rmSync(join(root, 'sub', 'x.log')); },
+    'No changes are required beyond the cleanup.');
+  assert.equal(calls, 13);
+  assert.equal(steers(result).length, 0);
+});
