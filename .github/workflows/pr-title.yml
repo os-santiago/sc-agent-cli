@@ -34,7 +34,7 @@ jobs:
       - name: Conventional-commit title
         # v6.1.1 — pinned to a commit SHA, not a mutable tag, per repo
         # supply-chain policy.
-        uses: amannn/action-semantic-pull-request@c5e23b7e584519ee15caa684cf60d056aa9f035f
+        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
