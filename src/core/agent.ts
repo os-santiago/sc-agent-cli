@@ -3,7 +3,6 @@ import chalk from 'chalk';
 import type { Message, StreamDelta, AgentCallbacks, ToolCall } from './types.js';
 import { OpenAICompatibleProvider } from './provider.js';
 import { resolve as resolvePath } from 'node:path';
-import { appendFileSecureSync } from '../utils/secure-fs.js';
 import { resolveFailoverChain } from './failover.js';
 import type { CandidateAttempt } from './failover.js';
 import { PhaseTracker, READ_ONLY_PHASE_DENIED_TOOLS, countReviewerVerdictMarkers } from './roles.js';
@@ -26,7 +25,7 @@ import {
   getWorkspaceGitState,
   getWorkspaceFingerprint,
   ignoredChangedSince,
-  ignoredParentDirs,
+  ignoredBaseline,
   hasWorktreeChanges,
   expectsWorkspaceMutation,
 } from '../utils/mutation-detector.js';
@@ -407,24 +406,17 @@ export class Agent {
     // usable fingerprint (no git, git failing) the worktree cannot be watched,
     // so the guard stays off (fail safe).
     const explorationArmed = explorationEnabled && explorationThreshold > 0;
-    if (explorationArmed && this.options.auditLog) {
-      // Create the audit log before the start instant: its creation inside
-      // an ignored directory would otherwise move that directory's mtime.
-      try {
-        appendFileSecureSync(resolvePath(this.options.auditLog), '');
-      } catch { /* the logger reports its own failures */ }
-    }
     // Date.now() is floored to the millisecond while file times keep the
-    // fraction: start the window at the next millisecond so files created
-    // just before (the audit log above) never compare as later. The first
+    // fraction: start the window at the next millisecond so files written
+    // just before never compare as later. The first
     // check comes after a model call, far later than 1 ms.
     const explorationSince = Date.now() + 1;
     const explorationBaseline = explorationArmed
       ? getWorkspaceFingerprint(this.options.workspaceRoot, explorationExclude) : null;
     // Directories holding ignored entries at the start: their mtime records
     // a later removal git no longer lists. Unknown keeps the guard off.
-    const explorationIgnoredDirs = explorationBaseline !== null ? ignoredParentDirs(this.options.workspaceRoot) : null;
-    if (explorationIgnoredDirs === null) explorationDisarmed = true;
+    const explorationIgnored = explorationBaseline !== null ? ignoredBaseline(this.options.workspaceRoot, explorationExclude) : null;
+    if (explorationIgnored === null) explorationDisarmed = true;
 
     // Reset first chunk flag for new run
     this.isFirstChunk = true;
@@ -824,7 +816,7 @@ export class Agent {
         // Files git ignores (dist/, build output) are not in the fingerprint;
         // they are walked only before acting. A write there since the start,
         // or a walk that cannot finish, disarms the guard for good.
-        if (exploration !== 'none' && ignoredChangedSince(this.options.workspaceRoot, explorationSince, explorationExclude, undefined, explorationIgnoredDirs ?? []) !== false) {
+        if (exploration !== 'none' && ignoredChangedSince(this.options.workspaceRoot, explorationSince, explorationExclude, undefined, explorationIgnored ?? undefined) !== false) {
           explorationDisarmed = true;
           exploration = 'none';
         }

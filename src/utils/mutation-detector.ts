@@ -178,16 +178,45 @@ function listIgnoredPaths(workspaceRoot: string): { top: string; paths: string[]
   return { top, paths: listed.toString('utf-8').split('\0').filter(Boolean).map(rel => join(top, rel.replace(/\/$/, ''))) };
 }
 
-/**
- * Directories that hold ignored entries (ai-sdlc#1845). Taken at the start
- * of a run and passed to {@link ignoredChangedSince}: once an ignored file
- * is removed git no longer lists it, but its directory's mtime records the
- * removal. Null when git fails.
- */
-export function ignoredParentDirs(workspaceRoot: string): string[] | null {
+/** Comparison key for paths: case-insensitive on Windows. */
+const pathKey = (path: string) => (process.platform === 'win32' ? path.toLowerCase() : path);
+
+/** Names in `dir`, minus the excluded paths, sorted; null when unreadable, [] when gone. */
+function listingWithout(dir: string, skip: ReadonlySet<string>): string[] | null {
+  try {
+    return readdirSync(dir).filter(name => !skip.has(pathKey(join(dir, name)))).sort();
+  } catch (err) {
+    return isMissing(err) ? [] : null;
+  }
+}
+
+/** Start-of-run state of the paths git ignores (ai-sdlc#1845). */
+export interface IgnoredBaseline {
+  /** Directories that held ignored entries: their mtime records a later removal git no longer lists. */
+  dirs: string[];
+  /**
+   * Listing of each directory that holds an excluded path (the agent's own
+   * files), keyed by {@link pathKey}. Such a directory is compared by its
+   * names, not its times: writes to the agent's own file may move them on
+   * some filesystems.
+   */
+  listings: Map<string, string[]>;
+}
+
+/** Snapshot taken at the start of a run, or null when git or a listing fails. */
+export function ignoredBaseline(workspaceRoot: string, exclude: readonly string[] = []): IgnoredBaseline | null {
   try {
     const listed = listIgnoredPaths(workspaceRoot);
-    return listed ? [...new Set(listed.paths.map(p => dirname(p)))] : null;
+    if (!listed) return null;
+    const skip = new Set(exclude.map(p => pathKey(canonicalPath(p))));
+    const listings = new Map<string, string[]>();
+    for (const path of exclude) {
+      const dir = dirname(canonicalPath(path));
+      const names = listingWithout(dir, skip);
+      if (names === null) return null;
+      listings.set(pathKey(dir), names);
+    }
+    return { dirs: [...new Set(listed.paths.map(p => dirname(p)))], listings };
   } catch {
     return null;
   }
@@ -197,62 +226,68 @@ export function ignoredParentDirs(workspaceRoot: string): string[] | null {
  * Whether anything under the paths git ignores was created, written or
  * removed at or after `sinceMs` (ai-sdlc#1845): neither the status nor the
  * diff shows ignored files, so a shell write to `dist/` would otherwise go
- * unseen. Compares the mtime and ctime of the repository root and of the
- * directories holding ignored entries (now, and `watchDirs` from the start
- * of the run, so removals count), then walks the ignored entries. Skips paths in `exclude`. Returns
- * null (unknown) when git fails, a path cannot be inspected for a reason
- * other than being gone, or the walk exceeds `limit` entries
- * ({@link IGNORED_SCAN_LIMIT} by default).
+ * unseen. Checks the repository root and the directories holding ignored
+ * entries (now, and at the start through `baseline`, so removals count),
+ * then walks the ignored entries, comparing mtime and ctime with `sinceMs`.
+ * A directory that holds an excluded path is compared by its listing
+ * against `baseline` instead (no baseline listing: changed). Skips paths in
+ * `exclude`. Returns null (unknown) when git fails, a path cannot be
+ * inspected for a reason other than being gone, or the walk exceeds `limit`
+ * entries ({@link IGNORED_SCAN_LIMIT} by default).
  */
 export function ignoredChangedSince(
   workspaceRoot: string,
   sinceMs: number,
   exclude: readonly string[] = [],
   limit: number = ignoredScan.limit,
-  watchDirs: readonly string[] = [],
+  baseline: IgnoredBaseline = { dirs: [], listings: new Map() },
 ): boolean | null {
   try {
     const listed = listIgnoredPaths(workspaceRoot);
     if (!listed) return null;
     const { top, paths } = listed;
-    const changed = (st: { mtimeMs: number; ctimeMs: number }) => st.mtimeMs >= sinceMs || st.ctimeMs >= sinceMs;
-    // The root is always watched: an ignored file created and removed there
-    // leaves no entry to list (the agent's audit log exists before the start).
-    for (const dir of new Set([top, ...watchDirs, ...paths.map(p => dirname(p))])) {
-      let st;
-      try {
-        st = lstatSync(dir);
-      } catch (err) {
-        if (isMissing(err)) return true; // the directory itself was removed
-        return null;
+    const skip = new Set(exclude.map(p => pathKey(canonicalPath(p))));
+    const ownDirs = new Set(exclude.map(p => pathKey(dirname(canonicalPath(p)))));
+    /** true changed, false unchanged, null unknown, undefined gone. */
+    const inspect = (path: string): boolean | null | undefined => {
+      if (ownDirs.has(pathKey(path))) {
+        const before = baseline.listings.get(pathKey(path));
+        const now = listingWithout(path, skip);
+        if (now === null) return null;
+        return before === undefined || before.length !== now.length || before.some((n, k) => n !== now[k]);
       }
-      if (changed(st)) return true;
+      try {
+        const st = lstatSync(path);
+        return st.mtimeMs >= sinceMs || st.ctimeMs >= sinceMs;
+      } catch (err) {
+        return isMissing(err) ? undefined : null;
+      }
+    };
+    // The root is always watched: an ignored file created and removed there
+    // leaves no entry to list.
+    for (const dir of new Set([top, ...baseline.dirs, ...paths.map(p => dirname(p))])) {
+      const changed = inspect(dir);
+      if (changed === undefined) return true; // the directory itself was removed
+      if (changed !== false) return changed;
     }
-    const skip = new Set(exclude.map(canonicalPath));
     const stack = [...paths];
     let seen = 0;
     while (stack.length > 0) {
       const path = stack.pop()!;
-      if (skip.has(path)) continue;
+      if (skip.has(pathKey(path))) continue;
       if (++seen > limit) return null;
-      let st;
+      const changed = inspect(path);
+      if (changed === undefined) continue; // removed: its directory records that
+      if (changed !== false) return changed;
+      let names: string[];
       try {
-        st = lstatSync(path);
+        if (!lstatSync(path).isDirectory()) continue;
+        names = readdirSync(path);
       } catch (err) {
-        if (isMissing(err)) continue; // removed: its directory's mtime records that
+        if (isMissing(err)) continue;
         return null;
       }
-      if (changed(st)) return true;
-      if (st.isDirectory()) {
-        let names: string[];
-        try {
-          names = readdirSync(path);
-        } catch (err) {
-          if (isMissing(err)) continue;
-          return null;
-        }
-        for (const name of names) stack.push(join(path, name));
-      }
+      for (const name of names) stack.push(join(path, name));
     }
     return false;
   } catch {

@@ -12,7 +12,7 @@ import {
   getWorkspaceGitState,
   getWorkspaceFingerprint,
   ignoredChangedSince,
-  ignoredParentDirs,
+  ignoredBaseline,
   hasWorktreeChanges,
   detectSessionMutations,
   expectsWorkspaceMutation,
@@ -424,15 +424,16 @@ test('ignoredChangedSince: sees writes, creations and removals under ignored pat
     mkdirSync(join(root, 'dist', 'deep'), { recursive: true });
     writeFileSync(join(root, 'dist/a.js'), 'x\n');
     writeFileSync(join(root, 'dist/deep/b.js'), 'x\n');
+    const bBase = ignoredBaseline(root, [join(root, 'dist/deep/b.js')])!;
     const since = Date.now() + 20;
     while (Date.now() < since + 10) await new Promise(r => setTimeout(r, 5));
     assert.equal(ignoredChangedSince(root, since), false);
     assert.equal(ignoredChangedSince(root, since, [], 2), null);
     writeFileSync(join(root, 'dist/deep/b.js'), 'y\n'); // in-place write: the directory mtime stays
     assert.equal(ignoredChangedSince(root, since), true);
-    assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')]), false, 'an excluded path is skipped');
+    assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')], undefined, bBase), false, 'an excluded path is skipped');
     rmSync(join(root, 'dist/a.js'));
-    assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')]), true, 'a removal moves the directory mtime');
+    assert.equal(ignoredChangedSince(root, since, [join(root, 'dist/deep/b.js')], undefined, bBase), true, 'a removal moves the directory mtime');
     assert.equal(ignoredChangedSince(join(tmpdir()), since), null, 'not a repository');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -451,10 +452,11 @@ test('exclusions match when the workspace is reached through a symlink (macOS /v
     assert.equal(getWorkspaceFingerprint(link, [audit]), base);
     mkdirSync(join(link, 'dist'));
     writeFileSync(join(link, 'dist', 'audit.jsonl'), '{}\n');
+    const linkBase = ignoredBaseline(link, [join(link, 'dist', 'audit.jsonl')])!;
     const since = Date.now() + 20;
     while (Date.now() < since + 10) await new Promise(r => setTimeout(r, 5));
     writeFileSync(join(link, 'dist', 'audit.jsonl'), '{}\n{}\n');
-    assert.equal(ignoredChangedSince(link, since, [join(link, 'dist', 'audit.jsonl')]), false);
+    assert.equal(ignoredChangedSince(link, since, [join(link, 'dist', 'audit.jsonl')], undefined, linkBase), false);
     assert.equal(ignoredChangedSince(link, since), true);
   } finally {
     rmSync(holder, { recursive: true, force: true });
@@ -477,15 +479,15 @@ test('ignoredChangedSince: a removed ignored file at the root or in a partly ign
     spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'more'], { cwd: root });
     writeFileSync(join(root, 'top.log'), 'x\n');
     writeFileSync(join(root, 'sub', 'x.log'), 'x\n');
-    const dirs = ignoredParentDirs(root);
-    assert.ok(dirs && dirs.length === 2, String(dirs));
+    const base = ignoredBaseline(root);
+    assert.ok(base && base.dirs.length === 2, String(base?.dirs));
     await tick();
     const since = Date.now();
     await tick();
-    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), false);
+    assert.equal(ignoredChangedSince(root, since, [], undefined, base!), false);
     rmSync(join(root, 'sub', 'x.log'));
     assert.equal(ignoredChangedSince(root, since), false, 'git no longer lists it: invisible without the start-of-run dirs');
-    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), true);
+    assert.equal(ignoredChangedSince(root, since, [], undefined, base!), true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -542,15 +544,15 @@ test('ignoredChangedSince: the root is watched even with no ignored entries (an 
   try {
     writeFileSync(join(root, '.gitignore'), '*.log\n');
     spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'logs'], { cwd: root });
-    const dirs = ignoredParentDirs(root);
-    assert.deepEqual(dirs, []);
+    const base = ignoredBaseline(root);
+    assert.deepEqual(base?.dirs, []);
     await tick();
     const since = Date.now();
     await tick();
-    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), false);
+    assert.equal(ignoredChangedSince(root, since, [], undefined, base!), false);
     writeFileSync(join(root, 'tmp.log'), 'x\n');
     rmSync(join(root, 'tmp.log'));
-    assert.equal(ignoredChangedSince(root, since, [], undefined, dirs!), true);
+    assert.equal(ignoredChangedSince(root, since, [], undefined, base!), true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -568,5 +570,30 @@ test('getWorkspaceFingerprint: an untracked symlink retargeted to another missin
     rmSync(join(root, 'link'));
     symlinkSync('missing-b', join(root, 'link'));
     assert.notEqual(getWorkspaceFingerprint(root), base);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('ignoredChangedSince: a directory holding an excluded file is compared by its names, not its times', async () => {
+  const root = committedRepo();
+  try {
+    mkdirSync(join(root, 'dist'));
+    const own = join(root, 'dist', 'audit.jsonl');
+    writeFileSync(own, '{}\n');
+    writeFileSync(join(root, 'dist', 'other.js'), 'x\n');
+    const base = ignoredBaseline(root, [own]);
+    assert.ok(base);
+    await tick();
+    const since = Date.now();
+    await tick();
+    writeFileSync(own, '{}\n{}\n');
+    const later = new Date(Date.now() + 5_000);
+    utimesSync(join(root, 'dist'), later, later); // some filesystems move the directory's times on such writes
+    assert.equal(ignoredChangedSince(root, since, [own], undefined, base!), false);
+    assert.equal(ignoredChangedSince(root, since, [], undefined, base!), true, 'without the exclusion the times count');
+    writeFileSync(join(root, 'dist', 'zz.js'), 'n\n'); // sorts last: only the count differs
+    assert.equal(ignoredChangedSince(root, since, [own], undefined, base!), true, 'a new name is a change');
+    rmSync(join(root, 'dist', 'zz.js'));
+    rmSync(join(root, 'dist', 'other.js'));
+    assert.equal(ignoredChangedSince(root, since, [own], undefined, base!), true, 'a removed name is a change');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
