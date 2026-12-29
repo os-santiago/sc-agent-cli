@@ -597,3 +597,51 @@ test('ignoredChangedSince: a directory holding an excluded file is compared by i
     assert.equal(ignoredChangedSince(root, since, [own], undefined, base!), true, 'a removed name is a change');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('ignoredChangedSince: an in-place rewrite of an ignored file with its mtime restored is seen through ctime', async () => {
+  const root = committedRepo();
+  try {
+    mkdirSync(join(root, 'dist'));
+    const file = join(root, 'dist', 'a.js');
+    writeFileSync(file, 'aaaa\n');
+    utimesSync(file, 1_700_000_000, 1_700_000_000);
+    await tick();
+    const since = Date.now();
+    await tick();
+    assert.equal(ignoredChangedSince(root, since), false);
+    writeFileSync(file, 'bbbb\n'); // in place: the directory times stay
+    utimesSync(file, 1_700_000_000, 1_700_000_000);
+    assert.ok(statSync(file).mtimeMs < since && statSync(join(root, 'dist')).mtimeMs < since);
+    assert.equal(ignoredChangedSince(root, since), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('getWorkspaceFingerprint: from a subdirectory it covers the whole repository and honours exclusions', () => {
+  const root = committedRepo();
+  try {
+    const git = (...args: string[]) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root });
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'b.ts'), 'b\n');
+    git('add', '.'); git('commit', '-qm', 'src');
+    const sub = join(root, 'src');
+    const subAudit = join(sub, 'audit.jsonl');
+    const rootAudit = join(root, 'audit.jsonl');
+    writeFileSync(subAudit, '{}\n');
+    writeFileSync(rootAudit, '{}\n');
+    const base = getWorkspaceFingerprint(sub, [subAudit, rootAudit]);
+    assert.ok(base);
+    writeFileSync(subAudit, '{}\n{}\n');
+    writeFileSync(rootAudit, '{}\n{}\n');
+    assert.equal(getWorkspaceFingerprint(sub, [subAudit, rootAudit]), base, 'excluded paths in and outside the subdirectory');
+    const changed = (label: string) => {
+      const now = getWorkspaceFingerprint(sub, [subAudit, rootAudit]);
+      assert.ok(now !== null && now !== base, label); // a null fingerprint is unknown, not a detected change
+    };
+    writeFileSync(join(root, 'notes.txt'), 'n\n');
+    changed('an untracked file outside the subdirectory');
+    rmSync(join(root, 'notes.txt'));
+    assert.equal(getWorkspaceFingerprint(sub, [subAudit, rootAudit]), base);
+    writeFileSync(join(root, 'a.ts'), 'changed\n');
+    changed('a tracked file outside the subdirectory');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
