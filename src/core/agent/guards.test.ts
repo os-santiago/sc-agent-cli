@@ -392,22 +392,52 @@ test('requestsReadOnly: the ai-sdlc toolchain paragraph is an editing task, not 
 
 test('requestsReadOnly: descriptive mentions of read-only are not requests (#664)', () => {
   for (const p of [
-    'Fix the bug in a.ts. The toolchain is mounted read-only.',
-    'Fix the bug in a.ts; the dependency cache directory is read-only.',
+    'Fix the bug in a.ts with the repository toolchain, read-only and offline.',
     'Implement the retry. Read only what you need.',
     'Read only the files you need, then fix the bug in a.ts.',
     'Fix the bug in a.ts.\nRead only what you need and run the tests.',
-    'Fix the bug: a read-only file system error is raised when the cache is full.',
+    'Fix the bug; it must stay fast. Read only what you need.',
+    'Fix the bug and read only what you need.',
+    'Fix the bug; you need to read only the files you change.',
+    `${' '.repeat(10)}Read only what you need, then fix the bug in a.ts.`,
     'Update the README-only section.',
     'Add a readonly modifier to the config fields.',
     'Corrige el issue #12; no modifiques los tests.',
     'Corrige el issue #12 sin modificar los tests.',
     'Corrige el issue #12 sin cambiar la API pública.',
+    'Corrige el issue #12 sin modificar archivos_generados.',
+  ]) assert.equal(requestsReadOnly(p), false, p);
+});
+
+test('requestsReadOnly: other descriptions of read-only things stay read-only (fail safe, guard off) (#664 re-audit)', () => {
+  for (const p of [
+    'Fix the bug in a.ts. The toolchain is mounted read-only.',
+    'Fix the bug in a.ts. The candidate is mounted read-only.',
+    'Fix the bug in a.ts; the dependency cache directory is read-only.',
+    'Fix the bug: a read-only file system error is raised when the cache is full.',
+    'Fix issue #12: the --read-only flag is ignored.',
+    'Fix issue #12: --read-only is ignored by the CLI.',
+    'Fix issue #12: make the config a read-only property.',
+    'Corrige el issue #12: el modo solo lectura no se respeta.',
     'Corrige el issue #12. El toolchain es de solo lectura.',
     'Corrige el issue #12. El toolchain es de sólo lectura.',
-    'Corrige el issue #12 sin modificar archivos_generados.',
     'Corrige el issue #12; la caché, montada de solo lectura, falla al arrancar.',
-  ]) assert.equal(requestsReadOnly(p), false, p);
+  ]) assert.equal(requestsReadOnly(p), true, p);
+});
+
+// ai-sdlc's BuildReviewPrompt (runtime/k8s/internal/executor/prompt.go at
+// os-santiago/ai-sdlc@58c5b6a1), rendered verbatim by Go with neutral
+// assignment data (example/app, issue 12, profile "profile: standard", 12 turns).
+const AI_SDLC_REVIEW_PROMPT = readFileSync(new URL('../../../test/fixtures/ai-sdlc/review-prompt.txt', import.meta.url), 'utf8')
+  .replace(/\r\n/g, '\n');
+
+test('requestsReadOnly: the ai-sdlc review prompt is read-only ("The candidate is mounted read-only.") (#664 re-audit P1)', () => {
+  assert.match(AI_SDLC_REVIEW_PROMPT, /^Independently review this candidate/);
+  assert.match(AI_SDLC_REVIEW_PROMPT, /The candidate is mounted read-only\./);
+  assert.equal(expectsWorkspaceMutation(AI_SDLC_REVIEW_PROMPT), true, 'the issue data says "Fix …"');
+  for (const p of [AI_SDLC_REVIEW_PROMPT, AI_SDLC_REVIEW_PROMPT.replace(/\n/g, ' '), AI_SDLC_REVIEW_PROMPT.replace(/\n/g, '\r\n')]) {
+    assert.equal(requestsReadOnly(p), true);
+  }
 });
 
 test('requestsReadOnly: read-only request phrasings, including the probe D4 misses (#664)', () => {
@@ -484,6 +514,36 @@ const AUDIT_READ_ONLY_REQUESTS = [
   'Find the bug. Do not make changes to the parser.',
   'Find the bug without making any changes to the code.',
   'Find the bug. You must not modify files in this repository.',
+  // delta re-audit on 7dc2f65: copulas before the spaced form, mounted and
+  // "<noun> is read-only" descriptions, dash forms, "reference", Spanish
+  'Treat this as read only the whole time.',
+  'This session is read only this time.',
+  'You are read only this time.',
+  'Be read only what this audit needs: no edits.',
+  'Treat this as read only what a reviewer would see.',
+  'Find the bug in a.ts. Read only this time.',
+  'Audit PR #5: read only the whole time.',
+  'Find the bug in a.ts. Read only\nwhat you find goes in the report.',
+  'Audit PR #5. Read-only what you find goes in the report.',
+  'Implement nothing yet: read only what you need. This review is read-only.',
+  'This session is read only what the files show, no edits.',
+  `Audit the fix in PR #5 and the related changes in the parser module${' '.repeat(60)}read only the files.`,
+  'The repository is mounted read-only; just review.',
+  'The workspace is mounted read-only, so only report findings.',
+  'The directory is read-only for you; report findings.',
+  'The filesystem is read-only, report only.',
+  'Audit the fix in PR #5.\n-Read-only\n-No network',
+  'Treat it as -read-only.',
+  '/review PR #5 --read-only',
+  'Run a review of PR #5 with --read-only.',
+  'A read-only reference check is enough.',
+  'Revisa el PR #5 en el modo solo lectura.',
+  'Trabaja en el modo solo lectura y revisa el PR #5.',
+  'En el modo de solo lectura, revisa el PR #5.',
+  'Revisa el PR #5 en un modo solo lectura.',
+  'El repositorio está montado en solo lectura; revisa el PR #5.',
+  'Revisa el PR #5 sin cambios.',
+  'Sin cambios, solo reporta.',
   // X1, X2: a label with no punctuation after it
   'Find the bug in issue #12. Read-only',
   'Find the bug in a.ts\nRead-only',
@@ -503,11 +563,6 @@ test('requestsReadOnly: requirement text in an issue body is not a request (#664
     'Fix issue #12: the migration must not delete any files.',
     'Fix issue #12. The editor says: cannot modify the file.',
     'Fix issue #12: users should not modify the workspace by hand.',
-    'Corrige el issue #12: el modo solo lectura no se respeta.',
-    'Fix issue #12: the --read-only flag is ignored.',
-    'Fix issue #12: make the config a read-only property.',
-    'Fix the bug in a.ts. The candidate is mounted read-only.',
-    'Fix issue #12: --read-only is ignored by the CLI.',
     'Fix issue #12. You must not modify the code in tests/a.ts.',
     'Fix issue #12. Avoid editing files in vendor/.',
     'Corrige el issue #12 sin modificar el archivo tests/a.ts.',
@@ -526,18 +581,17 @@ const MAIN_READ_ONLY_PATTERN = new RegExp([
 
 // The only contexts in which a prompt main called read-only may become an
 // editing task: descriptions, never requests.
+// Only the two exclusions ai-sdlc's generation prompt needs: "toolchain,
+// read-only" and "read only <what/the files> …" as a verb.
 const LISTED_DESCRIPTIVE = [
   AI_SDLC_TOOLCHAIN_GUIDANCE,
-  'Fix the bug in a.ts. The toolchain is mounted read-only.',
-  'Fix the bug in a.ts; the dependency cache directory is read-only.',
+  'Fix the bug in a.ts with the repository toolchain, read-only and offline.',
   'Implement the retry. Read only what you need.',
   'Read only the files you need, then fix the bug in a.ts.',
   'Fix the bug in a.ts.\nRead only what you need and run the tests.',
-  'Fix the bug: a read-only file system error is raised when the cache is full.',
-  'Fix issue #12: the --read-only flag is ignored.',
-  'Fix issue #12: make the config a read-only property.',
-  'Fix the bug in a.ts. The candidate is mounted read-only.',
-  'Fix issue #12: --read-only is ignored by the CLI.',
+  'Fix the bug; it must stay fast. Read only what you need.',
+  'Fix the bug and read only what you need.',
+  'Fix the bug; you need to read only the files you change.',
 ];
 
 const CORPUS_TASKS = ['Audit the fix in PR #5.', 'Fix-level review of issue #12.', 'Find the bug in a.ts.', 'Fix plan for the parser bug:', 'Check issue #7'];

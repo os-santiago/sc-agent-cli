@@ -276,10 +276,10 @@ export function explorationGrace(threshold: number): number {
  *
  * A false positive only leaves the guard off (fail safe); a false negative
  * steers or stops a legitimate read-only task. So any "read-only", "read
- * only" or "solo lectura" is a request unless it sits in one of the listed
- * descriptive contexts (#664): ai-sdlc's generation prompt says the
- * workspace "has the repository's own toolchain, read-only, and no network"
- * and asks to "read only what you need" in every editing task.
+ * only" or "solo lectura" is a request except in the two descriptive
+ * contexts ai-sdlc's generation prompt needs (#664): the workspace "has the
+ * repository's own toolchain, read-only, and no network", and "read only
+ * what you need".
  *
  * Linear time on untrusted prompts (issue bodies): context checks run on
  * bounded slices around each mention, and no pattern repeats a class that
@@ -320,40 +320,37 @@ const PROHIBITION_PATTERN = new RegExp([
   // archivos", "no modifiques nada"; not "no modifiques los tests").
   String.raw`\b(?:sin|no)\s+(?:modificar|cambiar|editar|tocar|escribir|modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|escriba)\s+(?:en\s+)?(?:nada|ning[uú]n\s+(?:archivo|fichero)|(?:(?:el|los|las|estos|estas|este|esta)\s+)?${WORKSPACE_OBJECT_ES})(?![\wáéíóúñ])(?!\s+(?:(?:en|de|bajo|dentro\s+de)\s+)?(?:el\s+|la\s+)?[\w.-]*(?:\/|\.\w)[\w./-]*)`,
   String.raw`\bno\s+(?:hagas|haga|hacer)\s+(?:ning[uú]n\s+cambio|cambios|modificaciones)\b`,
+  String.raw`\bsin\s+(?:ning[uú]n\s+)?(?:cambios?|modificaciones|ediciones)\b`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
 ].join('|'), 'i');
 
 const READ_ONLY_MENTION = /\bread[-\s]only\b|\bs[oó]lo\s+lectura\b/gi;
 /** Characters around a mention its context checks may look at. */
 const READ_ONLY_CONTEXT = 48;
-// Descriptive contexts, checked on the text just before a mention.
-const DESCRIPTIVE_BEFORE = new RegExp(String.raw`(?:${[
-  String.raw`\btoolchains?[ \t]*,\s*`, // ai-sdlc: "the repository's own toolchain, read-only," (the comma: "Audit the toolchain\nRead-only" is a label)
-  String.raw`\bmounted\s+(?:as\s+)?`, // "the candidate is mounted read-only"
-  String.raw`\b(?:cache|directory|dir|folder|filesystem|file\s+system|fs|volume|mount|image|layer|toolchain|dependencies|node_modules|vendor|disk|partition|share|bucket)\s+(?:is|are)\s+(?:mounted\s+)?(?:as\s+)?`,
-  String.raw`-`, // a CLI flag: "--read-only"
-  String.raw`\b(?:el|del|al|un)\s+modo\s+(?:de\s+)?`, // "el modo solo lectura no se respeta"
-  String.raw`\b(?:toolchain|sistema\s+de\s+archivos|directorio|carpeta|cach[eé]|volumen|montaje|disco|archivo|fichero|propiedad|campo)\s+(?:es|est[aá])\s+(?:montad[oa]\s+)?(?:de\s+|en\s+|como\s+)?`,
-  String.raw`\bmontad[oa]s?\s+(?:en\s+|como\s+)?(?:de\s+)?`,
-].join('|')})$`, 'i');
-// An explicit instruction before the mention is a request whatever follows:
-// "Stay read only this time", "Usa el modo solo lectura".
-const REQUEST_BEFORE = /\b(?:stay|remain|be|keep\s+(?:it|this|everything)|work|operate|act|proceed|strictly|purely|entirely|usa|use|utiliza|utilice|activa|active|emplea|trabaja|trabaje)\s+(?:(?:el|the)\s+modo\s+(?:de\s+)?)?$/i;
-// "read only <object>" as a verb ("read only what you need"); spaced form
-// only, on the same line.
-const VERB_AFTER = /^[ \t]+(?:what|whatever|which|the|those|these|this|that|a|an|files?|relevant|necessary|needed|enough|once|parts?|lines?|sections?|regions?|it|them|its|their|your)\b/i;
-// A property of a thing, not of the task: "a read-only file system error".
-// Same line only: "Read-only\n\nOptions: …" is a label.
-const DESCRIPTOR_AFTER = /^[- \t]+(?:file\s*systems?|fs|mounts?|volumes?|binds?|propert(?:y|ies)|fields?|objects?|attributes?|modifiers?|members?|variables?|arrays?|param(?:eter)?s?|props?|getters?|accessors?|structs?|types?|interfaces?|ref(?:erence)?s?|replicas?|transactions?|flags?|options?|settings?)\b/i;
+// The only descriptive contexts, both from ai-sdlc's generation prompt (a
+// real consumer): "the repository's own toolchain, read-only," (with the
+// comma: "Audit the toolchain\nRead-only" is a label) and "read only what you
+// need". Everything else errs toward read-only: a description such as "the
+// candidate is mounted read-only" (ai-sdlc's review prompt) or "the
+// --read-only flag is ignored" only leaves the guard off.
+const TOOLCHAIN_BEFORE = /\btoolchains?[ \t]*,\s*$/i;
+// "read only <object>" as a verb: spaced form, same line, followed by an
+// object ("what you need", "the files you need"), not a time expression
+// ("read only this time", "the whole time").
+const VERB_AFTER = /^[ \t]+(?:what|whatever|which|(?:the[ \t]+)?(?:files?|parts?|lines?|sections?|regions?|relevant|necessary|needed)\b)/i;
+// ... and in verb position: starting a clause ("Spend them on the change: read
+// only what you need") or after "and"/"to". After a copula or "as" it is a
+// state: "Treat this as read only what …", "Be read only what …".
+const VERB_POSITION = /(?:[.!?;:\n(]|\b(?:and|to))[ \t]*$/i;
 
 /** Whether one "read-only" / "solo lectura" mention reads as a request, not a description. */
 function readOnlyMentionIsRequest(prompt: string, index: number, mention: string): boolean {
   const before = prompt.slice(Math.max(0, index - READ_ONLY_CONTEXT), index);
   const after = prompt.slice(index + mention.length, index + mention.length + READ_ONLY_CONTEXT);
-  if (REQUEST_BEFORE.test(before)) return true;
-  if (DESCRIPTIVE_BEFORE.test(before)) return false;
-  if (/^read\s/i.test(mention) && VERB_AFTER.test(after)) return false;
-  return !DESCRIPTOR_AFTER.test(after);
+  if (TOOLCHAIN_BEFORE.test(before)) return false;
+  if (!/^read\s/i.test(mention) || !VERB_AFTER.test(after)) return true;
+  const atStart = index <= READ_ONLY_CONTEXT && /^[ \t]*$/.test(before);
+  return !(atStart || VERB_POSITION.test(before));
 }
 
 export function requestsReadOnly(prompt: string): boolean {
