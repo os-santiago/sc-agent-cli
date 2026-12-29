@@ -300,7 +300,12 @@ const GLOBAL_OBJECT = String.raw`(?:(?:to|in|into)\s+)?(?:anything|any\s+(?:file
 // to the public API" restrict part of an editing task. main's own forms
 // ("do not modify the file …") are kept as they were (fail safe).
 const NO_PATH = String.raw`(?!\s+(?:(?:in|under|inside|within|of|from|at|for)\s+)?(?:the\s+)?[\w.-]*(?:\/|\.\w)[\w./-]*)`;
-const NO_PARTIAL_TARGET = String.raw`(?!\s+(?:to|in|on|for)\s+(?!(?:the\s+|this\s+|any\s+)?(?:files?|code|codebase|workspace|worktree|repo|repository|source|anything|project)\b))`;
+// "… the code in tests", "… files in vendor" name a part; "in this
+// repository", "in the files", "in any way" do not.
+const NO_SCOPE = String.raw`(?!\s+(?:in|under|inside|within)\s+(?!(?:(?:the|this|any|all|these|those|your)\s+)?(?:repo|repository|files?|code|codebase|workspace|worktree|project|source|tree|way|place)\b))`;
+// A target, not a time: "changes to the public API" is partial, "changes
+// for now" or "changes in the meantime" is not.
+const NO_PARTIAL_TARGET = String.raw`(?!\s+(?:to|in|on)\s+(?!(?:the\s+|this\s+|any\s+)?(?:files?|code|codebase|workspace|worktree|repo|repository|source|anything|project|meantime|moment|time\s+being|now)\b))`;
 const WORKSPACE_OBJECT_ES = String.raw`(?:archivos?|ficheros?|c[oó]digo|repositorio|repo|workspace|proyecto)`;
 const PROHIBITION_PATTERN = new RegExp([
   // Only a global prohibition: "do not modify any files", "without
@@ -308,8 +313,8 @@ const PROHIBITION_PATTERN = new RegExp([
   // "do not push commits" or "do not modify the tests" restrict part of an
   // editing task and keep the guard on.
   String.raw`\b${NEGATION_ANYWHERE}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
-  String.raw`${NEGATION_TO_AGENT}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}${NO_PATH}`,
-  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+${CHANGE_VERB}\s+${GLOBAL_OBJECT}${NO_PATH}`,
+  String.raw`${NEGATION_TO_AGENT}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}${NO_PATH}${NO_SCOPE}`,
+  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+${CHANGE_VERB}\s+${GLOBAL_OBJECT}${NO_PATH}${NO_SCOPE}`,
   String.raw`\b(?:do\s+not|don['’]?t|never)\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
   String.raw`\b(?:without|(?:do\s+not|don['’]?t|never)\s+making)\s+(?:making\s+)?(?:any\s+)?(?:changes|edits|modifications)\b${NO_PARTIAL_TARGET}`,
   String.raw`${NEGATION_TO_AGENT}\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b${NO_PARTIAL_TARGET}`,
@@ -320,7 +325,7 @@ const PROHIBITION_PATTERN = new RegExp([
   // archivos", "no modifiques nada"; not "no modifiques los tests").
   String.raw`\b(?:sin|no)\s+(?:modificar|cambiar|editar|tocar|escribir|modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|escriba)\s+(?:en\s+)?(?:nada|ning[uú]n\s+(?:archivo|fichero)|(?:(?:el|los|las|estos|estas|este|esta)\s+)?${WORKSPACE_OBJECT_ES})(?![\wáéíóúñ])(?!\s+(?:(?:en|de|bajo|dentro\s+de)\s+)?(?:el\s+|la\s+)?[\w.-]*(?:\/|\.\w)[\w./-]*)`,
   String.raw`\bno\s+(?:hagas|haga|hacer)\s+(?:ning[uú]n\s+cambio|cambios|modificaciones)\b`,
-  String.raw`\bsin\s+(?:ning[uú]n\s+)?(?:cambios?|modificaciones|ediciones)\b`,
+  String.raw`\bsin\s+(?:ning[uú]n\s+)?(?:cambios?|modificaciones|ediciones)\b(?!\s+(?:en|a|de|sobre)\s+(?!(?:(?:el|la|los|las|este|esta|ning[uú]n)\s+)?(?:repositorio|repo|c[oó]digo|archivos?|ficheros?|proyecto|workspace|nada)(?![\wáéíóúñ])))`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
 ].join('|'), 'i');
 
@@ -333,15 +338,23 @@ const READ_ONLY_CONTEXT = 48;
 // need". Everything else errs toward read-only: a description such as "the
 // candidate is mounted read-only" (ai-sdlc's review prompt) or "the
 // --read-only flag is ignored" only leaves the guard off.
-const TOOLCHAIN_BEFORE = /\btoolchains?[ \t]*,\s*$/i;
+const TOOLCHAIN_BEFORE = /\btoolchains?[ \t]*,[ \t]*\n?[ \t]*$/i; // same paragraph
 // "read only <object>" as a verb: spaced form, same line, followed by an
 // object ("what you need", "the files you need"), not a time expression
 // ("read only this time", "the whole time").
 const VERB_AFTER = /^[ \t]+(?:what|whatever|which|(?:the[ \t]+)?(?:files?|parts?|lines?|sections?|regions?|relevant|necessary|needed)\b)/i;
-// ... and in verb position: starting a clause ("Spend them on the change: read
-// only what you need") or after "and"/"to". After a copula or "as" it is a
-// state: "Treat this as read only what …", "Be read only what …".
-const VERB_POSITION = /(?:[.!?;:\n(]|\b(?:and|to))[ \t]*$/i;
+// ... and in verb position: starting a clause (at the start of the text or
+// a line, after . ! ? ; : or "(") or after "and"/"to" ("Spend them on the
+// change: read only what you need"). After a copula or "as" it is a state:
+// "Treat this as read only what …", "Be read only what …".
+function inVerbPosition(prompt: string, index: number): boolean {
+  // Skip the spaces and tabs before the mention, without a window: each run
+  // is scanned once per mention that follows it, so the total stays linear.
+  let j = index - 1;
+  while (j >= 0 && (prompt[j] === ' ' || prompt[j] === '\t')) j--;
+  if (j < 0 || '.!?;:\n('.includes(prompt[j])) return true;
+  return /\b(?:and|to)$/i.test(prompt.slice(Math.max(0, j - 3), j + 1));
+}
 
 /** Whether one "read-only" / "solo lectura" mention reads as a request, not a description. */
 function readOnlyMentionIsRequest(prompt: string, index: number, mention: string): boolean {
@@ -349,8 +362,7 @@ function readOnlyMentionIsRequest(prompt: string, index: number, mention: string
   const after = prompt.slice(index + mention.length, index + mention.length + READ_ONLY_CONTEXT);
   if (TOOLCHAIN_BEFORE.test(before)) return false;
   if (!/^read\s/i.test(mention) || !VERB_AFTER.test(after)) return true;
-  const atStart = index <= READ_ONLY_CONTEXT && /^[ \t]*$/.test(before);
-  return !(atStart || VERB_POSITION.test(before));
+  return !inVerbPosition(prompt, index);
 }
 
 export function requestsReadOnly(prompt: string): boolean {

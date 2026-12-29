@@ -399,7 +399,10 @@ test('requestsReadOnly: descriptive mentions of read-only are not requests (#664
     'Fix the bug; it must stay fast. Read only what you need.',
     'Fix the bug and read only what you need.',
     'Fix the bug; you need to read only the files you change.',
+    'Fix the bug in a.ts (read only what you need).',
     `${' '.repeat(10)}Read only what you need, then fix the bug in a.ts.`,
+    `${' '.repeat(49)}Read only what you need, then fix the bug.`,
+    `Fix the bug in a.ts.\n${'\t'.repeat(60)}Read only what you need.`,
     'Update the README-only section.',
     'Add a readonly modifier to the config fields.',
     'Corrige el issue #12; no modifiques los tests.',
@@ -544,6 +547,13 @@ const AUDIT_READ_ONLY_REQUESTS = [
   'El repositorio está montado en solo lectura; revisa el PR #5.',
   'Revisa el PR #5 sin cambios.',
   'Sin cambios, solo reporta.',
+  'Use the veto read only what the policy allows.',
+  'Find the bug in issue #12 without making any changes for now.',
+  'Find the bug in issue #12 without making any changes for this review.',
+  'Find the bug in issue #12 without making any changes in the meantime.',
+  'Find the bug in issue #12. Audit the toolchain,\n\nRead-only.',
+  'Find the bug. You must not modify files in any way.',
+  'Revisa el issue #12 sin cambios en el código.',
   // X1, X2: a label with no punctuation after it
   'Find the bug in issue #12. Read-only',
   'Find the bug in a.ts\nRead-only',
@@ -567,6 +577,11 @@ test('requestsReadOnly: requirement text in an issue body is not a request (#664
     'Fix issue #12. Avoid editing files in vendor/.',
     'Corrige el issue #12 sin modificar el archivo tests/a.ts.',
     'Fix issue #12 without making changes to the public API.',
+    'Corrige el issue #12 sin cambios en la API pública.',
+    'Fix issue #12. You must not modify the code in tests.',
+    'Fix issue #12. Avoid editing files in vendor.',
+    'Fix issue #12. You must not modify the file tests/a.ts.',
+    'Fix issue #12. Avoid editing the file src/b.ts.',
   ]) assert.equal(requestsReadOnly(p), false, p);
 });
 
@@ -592,6 +607,7 @@ const LISTED_DESCRIPTIVE = [
   'Fix the bug; it must stay fast. Read only what you need.',
   'Fix the bug and read only what you need.',
   'Fix the bug; you need to read only the files you change.',
+  'Fix the bug in a.ts (read only what you need).',
 ];
 
 const CORPUS_TASKS = ['Audit the fix in PR #5.', 'Fix-level review of issue #12.', 'Find the bug in a.ts.', 'Fix plan for the parser bug:', 'Check issue #7'];
@@ -631,6 +647,10 @@ test('requestsReadOnly: linear on long adversarial whitespace and repeats (#664 
     ['repeated "and please "', 'and please '.repeat(20_000)],
     ['repeated "sin "', 'sin '.repeat(50_000)],
     ['a long word', `don't ${'a'.repeat(200_000)}`],
+    ['200k spaces then the verb form', `${' '.repeat(200_000)}read only what`],
+    ['repeated indented verb forms', `x${' '.repeat(50)}read only what `.repeat(3_000)],
+    ['repeated "you must not modify files in "', 'you must not modify files in '.repeat(6_000)],
+    ['repeated "sin cambios en "', 'sin cambios en '.repeat(15_000)],
   ] as const) {
     const start = performance.now();
     requestsReadOnly(`Fix the bug in a.ts.${input}`);
