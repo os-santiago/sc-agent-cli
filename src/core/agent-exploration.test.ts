@@ -269,7 +269,7 @@ test('an explicitly read-only request keeps the guard off even when it mentions 
 test('the ai-sdlc generation prompt arms the guard: its read-only toolchain sentence is not a read-only request (#664)', async () => {
   vi.stubEnv('SC_EXPLORATION_TURNS', '6');
   // ai-sdlc toolchainGuidance, rendered verbatim (see guards.test.ts).
-  const guidance = readFileSync(new URL('../../test/fixtures/ai-sdlc/toolchain-guidance.txt', import.meta.url), 'utf8');
+  const guidance = readFileSync(new URL('../../test/fixtures/ai-sdlc/toolchain-guidance.txt', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const a = agent(workspace());
   vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => read());
   const err = await a.run(`Fix issue #12: the bug in a.ts.\n\n${guidance}`).then(() => null, (e: unknown) => e);

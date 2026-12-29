@@ -372,7 +372,8 @@ test('requestsReadOnly: explicit read-only requests and explanation openers, not
 // ai-sdlc's toolchainGuidance paragraph (runtime/k8s/internal/executor/prompt.go
 // at os-santiago/ai-sdlc@62fa91f2), rendered verbatim for `npm test` at the
 // repository root. Every offline-tests generation carries it.
-const AI_SDLC_TOOLCHAIN_GUIDANCE = readFileSync(new URL('../../../test/fixtures/ai-sdlc/toolchain-guidance.txt', import.meta.url), 'utf8');
+const AI_SDLC_TOOLCHAIN_GUIDANCE = readFileSync(new URL('../../../test/fixtures/ai-sdlc/toolchain-guidance.txt', import.meta.url), 'utf8')
+  .replace(/\r\n/g, '\n'); // a Windows checkout may convert line endings
 
 test('requestsReadOnly: the ai-sdlc toolchain paragraph is an editing task, not a read-only request (#664)', () => {
   assert.match(AI_SDLC_TOOLCHAIN_GUIDANCE, /toolchain, read-only, and no network/);
@@ -381,6 +382,7 @@ test('requestsReadOnly: the ai-sdlc toolchain paragraph is an editing task, not 
     AI_SDLC_TOOLCHAIN_GUIDANCE,
     `Fix issue #12: the parser drops tabs.\n\n${AI_SDLC_TOOLCHAIN_GUIDANCE}`,
     AI_SDLC_TOOLCHAIN_GUIDANCE.replace(/\n/g, ' '),
+    AI_SDLC_TOOLCHAIN_GUIDANCE.replace(/\n/g, '\r\n'),
     AI_SDLC_TOOLCHAIN_GUIDANCE.toUpperCase(),
   ]) {
     assert.equal(expectsWorkspaceMutation(p), true);
