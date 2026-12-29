@@ -273,15 +273,38 @@ export function explorationGrace(threshold: number): number {
  * heuristic matches any "fix" or "modify", so "Explain how to fix X. Do not
  * modify any files." would arm a fatal stop. The guard stays off when the
  * prompt forbids changes or opens by asking for an explanation or analysis.
+ *
+ * "read-only" counts only as a request ("in read-only mode", "a read-only
+ * task", "stay read-only", a "Read-only:" label), never as a description:
+ * ai-sdlc's generation prompt says the workspace "has the repository's own
+ * toolchain, read-only, and no network" and asks to "read only what you
+ * need" in every editing task, and a bare match kept the guard off there
+ * (#664). A false positive only leaves the guard off (fail safe); a false
+ * negative would stop a legitimate read-only task, so every request
+ * phrasing below errs toward matching.
  */
+const NEGATION = String.raw`(?:do\s+not|don['’]?t|never|without|must\s+not|mustn['’]?t|should\s+not|shouldn['’]?t|may\s+not|shall\s+not|cannot|can\s+not|can['’]?t|avoid|refrain\s+from)`;
+const CHANGE_VERB = String.raw`(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)`;
+const WORKSPACE_OBJECT = String.raw`(?:files?|code|codebase|workspace|worktree|repo|repository|source)`;
+const READ_ONLY = String.raw`read[-\s]only`;
 const READ_ONLY_REQUEST_PATTERN = new RegExp([
   // Only a global prohibition: "do not modify any files", "without
-  // editing the code". "do not push commits" or "do not modify the tests"
-  // restrict part of an editing task and keep the guard on.
-  String.raw`\b(?:do\s+not|don'?t|never|without)\s+(?:\w+\s+)?(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)\s+(?:anything|any\s+(?:files?|code)|(?:the\s+)?(?:files?|code|codebase|workspace|worktree|repo|repository|source))\b`,
-  String.raw`\b(?:do\s+not|don'?t|never)\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
-  String.raw`\bread[-\s]only\b`,
+  // editing the code", "you must not modify files", "avoid editing files".
+  // "do not push commits" or "do not modify the tests" restrict part of an
+  // editing task and keep the guard on.
+  String.raw`\b${NEGATION}\s+(?:\w+\s+)?${CHANGE_VERB}\s+(?:(?:to|in|into)\s+)?(?:anything|any\s+(?:files?|code)|(?:(?:the|these|those|this)\s+)?${WORKSPACE_OBJECT})\b`,
+  String.raw`\b${NEGATION}\s+(?:make|making)\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`\bleave\s+(?:(?:the|all|these|those|this)\s+)?${WORKSPACE_OBJECT}\s+(?:unchanged|untouched|unmodified|intact|alone|as[-\s]is)\b`,
   String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,
+  // read-only as a request, not as a description of the toolchain or a mount.
+  String.raw`\b${READ_ONLY}\s+(?:mode|task|request|job|assignment|review|analysis|audit|investigation|exploration|pass|session|run)\b`,
+  String.raw`\b(?:task|request|job|assignment|work|review|analysis|audit|session|run|this|it)\s+is\s+(?:strictly\s+|purely\s+|entirely\s+)?${READ_ONLY}\b`,
+  String.raw`\b(?:be|stay|remain|work|operate|act|proceed|keep\s+(?:it|this|everything))\s+(?:strictly\s+|purely\s+|entirely\s+)?${READ_ONLY}\b`,
+  String.raw`(?:^|[\n(\[])\s*${READ_ONLY}\s*(?:[:.)\]\-–—]|$)`,
+  // Spanish: "sin modificar", "no modifiques archivos", "en modo solo lectura".
+  String.raw`\bsin\s+(?:modificar|cambiar|editar|tocar|escribir)\b`,
+  String.raw`\bno\s+(?:modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|modificar|cambiar|editar|tocar|hagas\s+cambios|haga\s+cambios)\b`,
+  String.raw`\bs[oó]lo\s+lectura\b`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
 ].join('|'), 'i');
 

@@ -36,7 +36,9 @@ import {
   ExplorationBudgetError,
   requestsReadOnly,
 } from './guards.js';
+import { readFileSync } from 'node:fs';
 import { classifyError, EXIT_CODES } from '../../utils/exit-codes.js';
+import { expectsWorkspaceMutation } from '../../utils/mutation-detector.js';
 import type { ToolUseRecord } from './tool-execution.js';
 
 // --- Empty-response guard ---------------------------------------------------
@@ -365,4 +367,72 @@ test('requestsReadOnly: explicit read-only requests and explanation openers, not
     'Fix the parser; do not modify the tests.',
     'Fix it without touching any tests.',
   ]) assert.equal(requestsReadOnly(p), false, p);
+});
+
+// ai-sdlc's toolchainGuidance paragraph (runtime/k8s/internal/executor/prompt.go
+// at os-santiago/ai-sdlc@62fa91f2), rendered verbatim for `npm test` at the
+// repository root. Every offline-tests generation carries it.
+const AI_SDLC_TOOLCHAIN_GUIDANCE = readFileSync(new URL('../../../test/fixtures/ai-sdlc/toolchain-guidance.txt', import.meta.url), 'utf8');
+
+test('requestsReadOnly: the ai-sdlc toolchain paragraph is an editing task, not a read-only request (#664)', () => {
+  assert.match(AI_SDLC_TOOLCHAIN_GUIDANCE, /toolchain, read-only, and no network/);
+  assert.match(AI_SDLC_TOOLCHAIN_GUIDANCE, /read only what\nyou need/);
+  for (const p of [
+    AI_SDLC_TOOLCHAIN_GUIDANCE,
+    `Fix issue #12: the parser drops tabs.\n\n${AI_SDLC_TOOLCHAIN_GUIDANCE}`,
+    AI_SDLC_TOOLCHAIN_GUIDANCE.replace(/\n/g, ' '),
+    AI_SDLC_TOOLCHAIN_GUIDANCE.toUpperCase(),
+  ]) {
+    assert.equal(expectsWorkspaceMutation(p), true);
+    assert.equal(requestsReadOnly(p), false, p.slice(0, 80));
+  }
+});
+
+test('requestsReadOnly: descriptive mentions of read-only are not requests (#664)', () => {
+  for (const p of [
+    'Fix the bug in a.ts. The toolchain is mounted read-only.',
+    'Fix the bug in a.ts; the dependency cache directory is read-only.',
+    'Implement the retry. Read only what you need.',
+    'Read only the files you need, then fix the bug in a.ts.',
+    'Fix the bug in a.ts.\nRead only what you need and run the tests.',
+    'Fix the bug: a read-only file system error is raised when the cache is full.',
+    'Update the README-only section.',
+    'Add a readonly modifier to the config fields.',
+  ]) assert.equal(requestsReadOnly(p), false, p);
+});
+
+test('requestsReadOnly: read-only request phrasings, including the probe D4 misses (#664)', () => {
+  for (const p of [
+    // probe D4
+    'Find the bug in a.ts. You must not modify files.',
+    'Find the bug in a.ts; do not modify these files.',
+    'Find the bug in a.ts and leave the code unchanged.',
+    'Find the bug in a.ts. Avoid editing files.',
+    // read-only as a request
+    'Fix-level audit of a.ts in read-only mode.',
+    'Fix-level audit of a.ts, in a read only mode.',
+    'This is a read-only task: find the bug in a.ts.',
+    'Find the bug in a.ts. This task is read-only.',
+    'Find the bug in a.ts. Stay read-only.',
+    'Find the bug in a.ts and remain strictly read-only.',
+    'Read-only: find the bug in a.ts.',
+    'Find the bug in a.ts (read-only).',
+    'Find the bug in a.ts.\nRead only.',
+    // case, punctuation and newline variants
+    'FIND THE BUG. DO NOT MODIFY ANY FILES.',
+    'Find the bug. Do not\nmodify any\nfiles.',
+    'Find the bug. Don’t change anything.',
+    'Find the bug. You mustn’t edit the code.',
+    'Find the bug. You should not touch the repository.',
+    'Find the bug. You cannot write to the workspace.',
+    'Find the bug. Refrain from editing the codebase.',
+    'Find the bug without making any changes.',
+    'Find the bug; leave the repository untouched.',
+    'Find the bug; leave all files as-is.',
+    // Spanish
+    'Encuentra el bug del issue #12 sin modificar archivos.',
+    'Revisa el issue #12; no modifiques nada.',
+    'Analiza el issue #12 en modo solo lectura.',
+    'Analiza el issue #12 en modo sólo lectura.',
+  ]) assert.equal(requestsReadOnly(p), true, p);
 });

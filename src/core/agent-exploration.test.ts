@@ -266,6 +266,30 @@ test('an explicitly read-only request keeps the guard off even when it mentions 
   }
 });
 
+test('the ai-sdlc generation prompt arms the guard: its read-only toolchain sentence is not a read-only request (#664)', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  // ai-sdlc toolchainGuidance, rendered verbatim (see guards.test.ts).
+  const guidance = readFileSync(new URL('../../test/fixtures/ai-sdlc/toolchain-guidance.txt', import.meta.url), 'utf8');
+  const a = agent(workspace());
+  vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => read());
+  const err = await a.run(`Fix issue #12: the bug in a.ts.\n\n${guidance}`).then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof ExplorationBudgetError, String(err));
+  assert.equal(classifyError(err), EXIT_CODES.LOOP_ABORT);
+});
+
+test('a read-only request in the D4 phrasings keeps the guard off (#664)', async () => {
+  vi.stubEnv('SC_EXPLORATION_TURNS', '6');
+  for (const prompt of ['Fix-level analysis of a.ts. You must not modify files.', 'Fix-level review of a.ts; leave the code unchanged.']) {
+    const a = agent(workspace());
+    let calls = 0;
+    vi.spyOn(a.provider, 'chatCompletion').mockImplementation(async () => ++calls <= 12 ? read() : { content: 'No changes are required: the bug is on line 1.' });
+    const result = await a.run(prompt);
+    assert.equal(calls, 13, prompt);
+    assert.equal(steers(result).length, 0, prompt);
+    vi.restoreAllMocks();
+  }
+});
+
 test('fail safe: a repository without a commit keeps the guard off', async () => {
   vi.stubEnv('SC_EXPLORATION_TURNS', '6');
   const { result, calls } = await readLoop(agent(workspace(true, false)), 12);
