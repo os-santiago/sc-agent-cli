@@ -295,6 +295,12 @@ const INSTRUCTION_START = String.raw`(?:^|[.!?;:\n])[ \t]*(?:please[ \t]+)?|\b(?
 const CHANGE_VERB = String.raw`(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)`;
 const WORKSPACE_OBJECT = String.raw`(?:files?|code|codebase|workspace|worktree|repo|repository|source)`;
 const GLOBAL_OBJECT = String.raw`(?:(?:to|in|into)\s+)?(?:anything|any\s+(?:files?|code)|(?:(?:the|these|those|this)\s+)?${WORKSPACE_OBJECT})\b`;
+// The forms new in #664 must cover everything: "you must not modify the code
+// in tests/a.ts", "avoid editing files in vendor/" and "without making changes
+// to the public API" restrict part of an editing task. main's own forms
+// ("do not modify the file …") are kept as they were (fail safe).
+const NO_PATH = String.raw`(?!\s+(?:(?:in|under|inside|within|of|from|at|for)\s+)?(?:the\s+)?[\w.-]*(?:\/|\.\w)[\w./-]*)`;
+const NO_PARTIAL_TARGET = String.raw`(?!\s+(?:to|in|on|for)\s+(?!(?:the\s+|this\s+|any\s+)?(?:files?|code|codebase|workspace|worktree|repo|repository|source|anything|project)\b))`;
 const WORKSPACE_OBJECT_ES = String.raw`(?:archivos?|ficheros?|c[oó]digo|repositorio|repo|workspace|proyecto)`;
 const PROHIBITION_PATTERN = new RegExp([
   // Only a global prohibition: "do not modify any files", "without
@@ -302,16 +308,17 @@ const PROHIBITION_PATTERN = new RegExp([
   // "do not push commits" or "do not modify the tests" restrict part of an
   // editing task and keep the guard on.
   String.raw`\b${NEGATION_ANYWHERE}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
-  String.raw`${NEGATION_TO_AGENT}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
-  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
-  String.raw`\b${NEGATION_ANYWHERE}\s+(?:make|making)\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
-  String.raw`${NEGATION_TO_AGENT}\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
-  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+making\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`${NEGATION_TO_AGENT}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}${NO_PATH}`,
+  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+${CHANGE_VERB}\s+${GLOBAL_OBJECT}${NO_PATH}`,
+  String.raw`\b(?:do\s+not|don['’]?t|never)\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`\b(?:without|(?:do\s+not|don['’]?t|never)\s+making)\s+(?:making\s+)?(?:any\s+)?(?:changes|edits|modifications)\b${NO_PARTIAL_TARGET}`,
+  String.raw`${NEGATION_TO_AGENT}\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b${NO_PARTIAL_TARGET}`,
+  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+making\s+(?:any\s+)?(?:changes|edits|modifications)\b${NO_PARTIAL_TARGET}`,
   String.raw`(?:${INSTRUCTION_START})leave\s+(?:(?:the|all|these|those|this)\s+)?${WORKSPACE_OBJECT}\s+(?:unchanged|untouched|unmodified|intact|alone|as[-\s]is)\b`,
   String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,
   // Spanish, with the same limit: a global prohibition ("sin modificar
   // archivos", "no modifiques nada"; not "no modifiques los tests").
-  String.raw`\b(?:sin|no)\s+(?:modificar|cambiar|editar|tocar|escribir|modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|escriba)\s+(?:en\s+)?(?:nada|ning[uú]n\s+(?:archivo|fichero)|(?:(?:el|los|las|estos|estas|este|esta)\s+)?${WORKSPACE_OBJECT_ES})(?![\wáéíóúñ])`,
+  String.raw`\b(?:sin|no)\s+(?:modificar|cambiar|editar|tocar|escribir|modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|escriba)\s+(?:en\s+)?(?:nada|ning[uú]n\s+(?:archivo|fichero)|(?:(?:el|los|las|estos|estas|este|esta)\s+)?${WORKSPACE_OBJECT_ES})(?![\wáéíóúñ])(?!\s+(?:(?:en|de|bajo|dentro\s+de)\s+)?(?:el\s+|la\s+)?[\w.-]*(?:\/|\.\w)[\w./-]*)`,
   String.raw`\bno\s+(?:hagas|haga|hacer)\s+(?:ning[uú]n\s+cambio|cambios|modificaciones)\b`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
 ].join('|'), 'i');
@@ -321,7 +328,7 @@ const READ_ONLY_MENTION = /\bread[-\s]only\b|\bs[oó]lo\s+lectura\b/gi;
 const READ_ONLY_CONTEXT = 48;
 // Descriptive contexts, checked on the text just before a mention.
 const DESCRIPTIVE_BEFORE = new RegExp(String.raw`(?:${[
-  String.raw`\btoolchains?\s*,?\s*`, // ai-sdlc: "the repository's own toolchain, read-only,"
+  String.raw`\btoolchains?[ \t]*,\s*`, // ai-sdlc: "the repository's own toolchain, read-only," (the comma: "Audit the toolchain\nRead-only" is a label)
   String.raw`\bmounted\s+(?:as\s+)?`, // "the candidate is mounted read-only"
   String.raw`\b(?:cache|directory|dir|folder|filesystem|file\s+system|fs|volume|mount|image|layer|toolchain|dependencies|node_modules|vendor|disk|partition|share|bucket)\s+(?:is|are)\s+(?:mounted\s+)?(?:as\s+)?`,
   String.raw`-`, // a CLI flag: "--read-only"
@@ -329,15 +336,21 @@ const DESCRIPTIVE_BEFORE = new RegExp(String.raw`(?:${[
   String.raw`\b(?:toolchain|sistema\s+de\s+archivos|directorio|carpeta|cach[eé]|volumen|montaje|disco|archivo|fichero|propiedad|campo)\s+(?:es|est[aá])\s+(?:montad[oa]\s+)?(?:de\s+|en\s+|como\s+)?`,
   String.raw`\bmontad[oa]s?\s+(?:en\s+|como\s+)?(?:de\s+)?`,
 ].join('|')})$`, 'i');
-// "read only <object>" as a verb ("read only what you need"); spaced form only.
-const VERB_AFTER = /^\s+(?:what|whatever|which|the|those|these|this|that|a|an|files?|relevant|necessary|needed|enough|once|parts?|lines?|sections?|regions?|it|them|its|their|your)\b/i;
+// An explicit instruction before the mention is a request whatever follows:
+// "Stay read only this time", "Usa el modo solo lectura".
+const REQUEST_BEFORE = /\b(?:stay|remain|be|keep\s+(?:it|this|everything)|work|operate|act|proceed|strictly|purely|entirely|usa|use|utiliza|utilice|activa|active|emplea|trabaja|trabaje)\s+(?:(?:el|the)\s+modo\s+(?:de\s+)?)?$/i;
+// "read only <object>" as a verb ("read only what you need"); spaced form
+// only, on the same line.
+const VERB_AFTER = /^[ \t]+(?:what|whatever|which|the|those|these|this|that|a|an|files?|relevant|necessary|needed|enough|once|parts?|lines?|sections?|regions?|it|them|its|their|your)\b/i;
 // A property of a thing, not of the task: "a read-only file system error".
-const DESCRIPTOR_AFTER = /^[-\s]+(?:file\s*systems?|fs|mounts?|volumes?|binds?|propert(?:y|ies)|fields?|objects?|attributes?|modifiers?|members?|variables?|arrays?|param(?:eter)?s?|props?|getters?|accessors?|structs?|types?|interfaces?|ref(?:erence)?s?|replicas?|transactions?|flags?|options?|settings?)\b/i;
+// Same line only: "Read-only\n\nOptions: …" is a label.
+const DESCRIPTOR_AFTER = /^[- \t]+(?:file\s*systems?|fs|mounts?|volumes?|binds?|propert(?:y|ies)|fields?|objects?|attributes?|modifiers?|members?|variables?|arrays?|param(?:eter)?s?|props?|getters?|accessors?|structs?|types?|interfaces?|ref(?:erence)?s?|replicas?|transactions?|flags?|options?|settings?)\b/i;
 
 /** Whether one "read-only" / "solo lectura" mention reads as a request, not a description. */
 function readOnlyMentionIsRequest(prompt: string, index: number, mention: string): boolean {
   const before = prompt.slice(Math.max(0, index - READ_ONLY_CONTEXT), index);
   const after = prompt.slice(index + mention.length, index + mention.length + READ_ONLY_CONTEXT);
+  if (REQUEST_BEFORE.test(before)) return true;
   if (DESCRIPTIVE_BEFORE.test(before)) return false;
   if (/^read\s/i.test(mention) && VERB_AFTER.test(after)) return false;
   return !DESCRIPTOR_AFTER.test(after);

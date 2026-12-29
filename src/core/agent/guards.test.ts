@@ -473,6 +473,17 @@ const AUDIT_READ_ONLY_REQUESTS = [
   'Audit the fix in PR #5; read-only the whole way.',
   'Audit the toolchain fix in PR #5. Read-only.',
   'Find the bug in a.ts. The cache directory is read-only. This review is read-only.',
+  // review round on 9deb665: explicit instructions, a label before a blank
+  // line, a line break after "toolchain"; main's own "do not" forms unchanged
+  'Encuentra el bug del issue #12. Usa el modo solo lectura.',
+  'Find the bug in issue #12. Stay read only this time.',
+  'Find the bug in issue #12. Read-only\n\nOptions: report findings only.',
+  'Find the bug in a.ts. Read only\nThe findings go in the PR comment.',
+  'Audit the toolchain\nRead-only',
+  'Find the bug. Do not modify the file tests/a.ts.',
+  'Find the bug. Do not make changes to the parser.',
+  'Find the bug without making any changes to the code.',
+  'Find the bug. You must not modify files in this repository.',
   // X1, X2: a label with no punctuation after it
   'Find the bug in issue #12. Read-only',
   'Find the bug in a.ts\nRead-only',
@@ -497,6 +508,10 @@ test('requestsReadOnly: requirement text in an issue body is not a request (#664
     'Fix issue #12: make the config a read-only property.',
     'Fix the bug in a.ts. The candidate is mounted read-only.',
     'Fix issue #12: --read-only is ignored by the CLI.',
+    'Fix issue #12. You must not modify the code in tests/a.ts.',
+    'Fix issue #12. Avoid editing files in vendor/.',
+    'Corrige el issue #12 sin modificar el archivo tests/a.ts.',
+    'Fix issue #12 without making changes to the public API.',
   ]) assert.equal(requestsReadOnly(p), false, p);
 });
 
