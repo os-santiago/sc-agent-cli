@@ -400,6 +400,12 @@ test('requestsReadOnly: descriptive mentions of read-only are not requests (#664
     'Fix the bug: a read-only file system error is raised when the cache is full.',
     'Update the README-only section.',
     'Add a readonly modifier to the config fields.',
+    'Corrige el issue #12; no modifiques los tests.',
+    'Corrige el issue #12 sin modificar los tests.',
+    'Corrige el issue #12 sin cambiar la API pública.',
+    'Corrige el issue #12. El toolchain es de solo lectura.',
+    'Corrige el issue #12. El toolchain es de sólo lectura.',
+    'Corrige el issue #12 sin modificar archivos_generados.',
   ]) assert.equal(requestsReadOnly(p), false, p);
 });
 
@@ -420,6 +426,8 @@ test('requestsReadOnly: read-only request phrasings, including the probe D4 miss
     'Read-only: find the bug in a.ts.',
     'Find the bug in a.ts (read-only).',
     'Find the bug in a.ts.\nRead only.',
+    'Find the bug in issue #12. Read-only.',
+    'Find the bug in issue #12; read-only!',
     // case, punctuation and newline variants
     'FIND THE BUG. DO NOT MODIFY ANY FILES.',
     'Find the bug. Do not\nmodify any\nfiles.',
@@ -436,5 +444,8 @@ test('requestsReadOnly: read-only request phrasings, including the probe D4 miss
     'Revisa el issue #12; no modifiques nada.',
     'Analiza el issue #12 en modo solo lectura.',
     'Analiza el issue #12 en modo sólo lectura.',
+    'Revisa el issue #12. Solo lectura.',
+    'Revisa el issue #12; no hagas cambios.',
+    'Revisa el issue #12 sin tocar el código.',
   ]) assert.equal(requestsReadOnly(p), true, p);
 });

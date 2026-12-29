@@ -287,6 +287,11 @@ const NEGATION = String.raw`(?:do\s+not|don['’]?t|never|without|must\s+not|mus
 const CHANGE_VERB = String.raw`(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)`;
 const WORKSPACE_OBJECT = String.raw`(?:files?|code|codebase|workspace|worktree|repo|repository|source)`;
 const READ_ONLY = String.raw`read[-\s]only`;
+const WORKSPACE_OBJECT_ES = String.raw`(?:archivos?|ficheros?|c[oó]digo|repositorio|repo|workspace|proyecto)`;
+// A label starts the text, a line or a sentence ("… issue #12. Read-only."),
+// or sits in brackets, and ends there: "Read only what you need" is no label.
+const LABEL_START = String.raw`(?:^|[\n(\[]|[.!?;:]\s)\s*`;
+const LABEL_END = String.raw`[:.!;)\]\-–—]|$`;
 const READ_ONLY_REQUEST_PATTERN = new RegExp([
   // Only a global prohibition: "do not modify any files", "without
   // editing the code", "you must not modify files", "avoid editing files".
@@ -300,11 +305,16 @@ const READ_ONLY_REQUEST_PATTERN = new RegExp([
   String.raw`\b${READ_ONLY}\s+(?:mode|task|request|job|assignment|review|analysis|audit|investigation|exploration|pass|session|run)\b`,
   String.raw`\b(?:task|request|job|assignment|work|review|analysis|audit|session|run|this|it)\s+is\s+(?:strictly\s+|purely\s+|entirely\s+)?${READ_ONLY}\b`,
   String.raw`\b(?:be|stay|remain|work|operate|act|proceed|keep\s+(?:it|this|everything))\s+(?:strictly\s+|purely\s+|entirely\s+)?${READ_ONLY}\b`,
-  String.raw`(?:^|[\n(\[])\s*${READ_ONLY}\s*(?:[:.)\]\-–—]|$)`,
-  // Spanish: "sin modificar", "no modifiques archivos", "en modo solo lectura".
-  String.raw`\bsin\s+(?:modificar|cambiar|editar|tocar|escribir)\b`,
-  String.raw`\bno\s+(?:modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|modificar|cambiar|editar|tocar|hagas\s+cambios|haga\s+cambios)\b`,
-  String.raw`\bs[oó]lo\s+lectura\b`,
+  // A label: at the start of the text, a line or a sentence, or in brackets.
+  String.raw`${LABEL_START}${READ_ONLY}\s*(?:${LABEL_END})`,
+  // Spanish, with the same limits: a global prohibition ("sin modificar
+  // archivos", "no modifiques nada"; not "no modifiques los tests") and
+  // "solo lectura" only as a request ("en modo solo lectura", "Solo lectura:").
+  String.raw`\b(?:sin|no)\s+(?:modificar|cambiar|editar|tocar|escribir|modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|escriba)\s+(?:en\s+)?(?:nada|ning[uú]n\s+(?:archivo|fichero)|(?:(?:el|los|las|estos|estas|este|esta)\s+)?${WORKSPACE_OBJECT_ES})(?![\wáéíóúñ])`,
+  String.raw`\bno\s+(?:hagas|haga|hacer)\s+(?:ning[uú]n\s+cambio|cambios|modificaciones)\b`,
+  String.raw`\b(?:modo|tarea|revisi[oó]n|an[aá]lisis|auditor[ií]a)\s+(?:de\s+)?s[oó]lo\s+lectura\b`,
+  String.raw`\b(?:tarea|petici[oó]n|trabajo|revisi[oó]n|an[aá]lisis|esto)\s+es\s+(?:de\s+)?s[oó]lo\s+lectura\b`,
+  String.raw`${LABEL_START}s[oó]lo\s+lectura\s*(?:${LABEL_END})`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
 ].join('|'), 'i');
 

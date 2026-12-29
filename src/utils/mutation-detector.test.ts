@@ -633,11 +633,15 @@ test('getWorkspaceFingerprint: from a subdirectory it covers the whole repositor
     writeFileSync(subAudit, '{}\n{}\n');
     writeFileSync(rootAudit, '{}\n{}\n');
     assert.equal(getWorkspaceFingerprint(sub, [subAudit, rootAudit]), base, 'excluded paths in and outside the subdirectory');
+    const changed = (label: string) => {
+      const now = getWorkspaceFingerprint(sub, [subAudit, rootAudit]);
+      assert.ok(now !== null && now !== base, label); // a null fingerprint is unknown, not a detected change
+    };
     writeFileSync(join(root, 'notes.txt'), 'n\n');
-    assert.notEqual(getWorkspaceFingerprint(sub, [subAudit, rootAudit]), base, 'an untracked file outside the subdirectory');
+    changed('an untracked file outside the subdirectory');
     rmSync(join(root, 'notes.txt'));
     assert.equal(getWorkspaceFingerprint(sub, [subAudit, rootAudit]), base);
     writeFileSync(join(root, 'a.ts'), 'changed\n');
-    assert.notEqual(getWorkspaceFingerprint(sub, [subAudit, rootAudit]), base, 'a tracked file outside the subdirectory');
+    changed('a tracked file outside the subdirectory');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
