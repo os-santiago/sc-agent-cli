@@ -274,52 +274,82 @@ export function explorationGrace(threshold: number): number {
  * modify any files." would arm a fatal stop. The guard stays off when the
  * prompt forbids changes or opens by asking for an explanation or analysis.
  *
- * "read-only" counts only as a request ("in read-only mode", "a read-only
- * task", "stay read-only", a "Read-only:" label), never as a description:
- * ai-sdlc's generation prompt says the workspace "has the repository's own
- * toolchain, read-only, and no network" and asks to "read only what you
- * need" in every editing task, and a bare match kept the guard off there
- * (#664). A false positive only leaves the guard off (fail safe); a false
- * negative would stop a legitimate read-only task, so every request
- * phrasing below errs toward matching.
+ * A false positive only leaves the guard off (fail safe); a false negative
+ * steers or stops a legitimate read-only task. So any "read-only", "read
+ * only" or "solo lectura" is a request unless it sits in one of the listed
+ * descriptive contexts (#664): ai-sdlc's generation prompt says the
+ * workspace "has the repository's own toolchain, read-only, and no network"
+ * and asks to "read only what you need" in every editing task.
+ *
+ * Linear time on untrusted prompts (issue bodies): context checks run on
+ * bounded slices around each mention, and no pattern repeats a class that
+ * overlaps the anchor before it.
  */
-const NEGATION = String.raw`(?:do\s+not|don['’]?t|never|without|must\s+not|mustn['’]?t|should\s+not|shouldn['’]?t|may\s+not|shall\s+not|cannot|can\s+not|can['’]?t|avoid|refrain\s+from)`;
+const NEGATION_ANYWHERE = String.raw`(?:do\s+not|don['’]?t|never|without)`;
+// Newer modals only when addressed to the agent: "the CLI must not change
+// files when --dry-run is given" is requirement text, not a request.
+const NEGATION_TO_AGENT = String.raw`\byou\s+(?:must\s+not|mustn['’]?t|should\s+not|shouldn['’]?t|may\s+not|shall\s+not|cannot|can\s+not|can['’]?t|are\s+not\s+(?:allowed|permitted)\s+to)`;
+// "Avoid …", "Leave … unchanged" only as an instruction: at the start of the
+// text, a line or a sentence, or after "and", "please" or "just".
+const INSTRUCTION_START = String.raw`(?:^|[.!?;:\n])[ \t]*(?:please[ \t]+)?|\b(?:and|please|just)[ \t]+`;
 const CHANGE_VERB = String.raw`(?:modify|modifying|change|changing|edit|editing|touch|touching|write|writing|alter|altering|update|updating|delete|deleting|create|creating|rewrite|rewriting)`;
 const WORKSPACE_OBJECT = String.raw`(?:files?|code|codebase|workspace|worktree|repo|repository|source)`;
-const READ_ONLY = String.raw`read[-\s]only`;
+const GLOBAL_OBJECT = String.raw`(?:(?:to|in|into)\s+)?(?:anything|any\s+(?:files?|code)|(?:(?:the|these|those|this)\s+)?${WORKSPACE_OBJECT})\b`;
 const WORKSPACE_OBJECT_ES = String.raw`(?:archivos?|ficheros?|c[oó]digo|repositorio|repo|workspace|proyecto)`;
-// A label starts the text, a line or a sentence ("… issue #12. Read-only."),
-// or sits in brackets, and ends there: "Read only what you need" is no label.
-const LABEL_START = String.raw`(?:^|[\n(\[]|[.!?;:]\s)\s*`;
-const LABEL_END = String.raw`[:.!;)\]\-–—]|$`;
-const READ_ONLY_REQUEST_PATTERN = new RegExp([
+const PROHIBITION_PATTERN = new RegExp([
   // Only a global prohibition: "do not modify any files", "without
   // editing the code", "you must not modify files", "avoid editing files".
   // "do not push commits" or "do not modify the tests" restrict part of an
   // editing task and keep the guard on.
-  String.raw`\b${NEGATION}\s+(?:\w+\s+)?${CHANGE_VERB}\s+(?:(?:to|in|into)\s+)?(?:anything|any\s+(?:files?|code)|(?:(?:the|these|those|this)\s+)?${WORKSPACE_OBJECT})\b`,
-  String.raw`\b${NEGATION}\s+(?:make|making)\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
-  String.raw`\bleave\s+(?:(?:the|all|these|those|this)\s+)?${WORKSPACE_OBJECT}\s+(?:unchanged|untouched|unmodified|intact|alone|as[-\s]is)\b`,
+  String.raw`\b${NEGATION_ANYWHERE}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
+  String.raw`${NEGATION_TO_AGENT}\s+(?:\w+\s+)?${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
+  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+${CHANGE_VERB}\s+${GLOBAL_OBJECT}`,
+  String.raw`\b${NEGATION_ANYWHERE}\s+(?:make|making)\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`${NEGATION_TO_AGENT}\s+make\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`(?:${INSTRUCTION_START})(?:avoid|refrain\s+from)\s+making\s+(?:any\s+)?(?:changes|edits|modifications)\b`,
+  String.raw`(?:${INSTRUCTION_START})leave\s+(?:(?:the|all|these|those|this)\s+)?${WORKSPACE_OBJECT}\s+(?:unchanged|untouched|unmodified|intact|alone|as[-\s]is)\b`,
   String.raw`\bno\s+(?:file\s+|code\s+)?(?:changes|edits|modifications)\b`,
-  // read-only as a request, not as a description of the toolchain or a mount.
-  String.raw`\b${READ_ONLY}\s+(?:mode|task|request|job|assignment|review|analysis|audit|investigation|exploration|pass|session|run)\b`,
-  String.raw`\b(?:task|request|job|assignment|work|review|analysis|audit|session|run|this|it)\s+is\s+(?:strictly\s+|purely\s+|entirely\s+)?${READ_ONLY}\b`,
-  String.raw`\b(?:be|stay|remain|work|operate|act|proceed|keep\s+(?:it|this|everything))\s+(?:strictly\s+|purely\s+|entirely\s+)?${READ_ONLY}\b`,
-  // A label: at the start of the text, a line or a sentence, or in brackets.
-  String.raw`${LABEL_START}${READ_ONLY}\s*(?:${LABEL_END})`,
-  // Spanish, with the same limits: a global prohibition ("sin modificar
-  // archivos", "no modifiques nada"; not "no modifiques los tests") and
-  // "solo lectura" only as a request ("en modo solo lectura", "Solo lectura:").
+  // Spanish, with the same limit: a global prohibition ("sin modificar
+  // archivos", "no modifiques nada"; not "no modifiques los tests").
   String.raw`\b(?:sin|no)\s+(?:modificar|cambiar|editar|tocar|escribir|modifiques|cambies|edites|toques|escribas|modifique|cambie|edite|toque|escriba)\s+(?:en\s+)?(?:nada|ning[uú]n\s+(?:archivo|fichero)|(?:(?:el|los|las|estos|estas|este|esta)\s+)?${WORKSPACE_OBJECT_ES})(?![\wáéíóúñ])`,
   String.raw`\bno\s+(?:hagas|haga|hacer)\s+(?:ning[uú]n\s+cambio|cambios|modificaciones)\b`,
-  String.raw`\b(?:modo|tarea|revisi[oó]n|an[aá]lisis|auditor[ií]a)\s+(?:de\s+)?s[oó]lo\s+lectura\b`,
-  String.raw`\b(?:tarea|petici[oó]n|trabajo|revisi[oó]n|an[aá]lisis|esto)\s+es\s+(?:de\s+)?s[oó]lo\s+lectura\b`,
-  String.raw`${LABEL_START}s[oó]lo\s+lectura\s*(?:${LABEL_END})`,
   String.raw`^\s*(?:explain|describe|summari[sz]e|analy[sz]e|review|investigate|what|why|how|which)\b`,
 ].join('|'), 'i');
 
+const READ_ONLY_MENTION = /\bread[-\s]only\b|\bs[oó]lo\s+lectura\b/gi;
+/** Characters around a mention its context checks may look at. */
+const READ_ONLY_CONTEXT = 48;
+// Descriptive contexts, checked on the text just before a mention.
+const DESCRIPTIVE_BEFORE = new RegExp(String.raw`(?:${[
+  String.raw`\btoolchains?\s*,?\s*`, // ai-sdlc: "the repository's own toolchain, read-only,"
+  String.raw`\bmounted\s+(?:as\s+)?`, // "the candidate is mounted read-only"
+  String.raw`\b(?:cache|directory|dir|folder|filesystem|file\s+system|fs|volume|mount|image|layer|toolchain|dependencies|node_modules|vendor|disk|partition|share|bucket)\s+(?:is|are)\s+(?:mounted\s+)?(?:as\s+)?`,
+  String.raw`-`, // a CLI flag: "--read-only"
+  String.raw`\b(?:el|del|al|un)\s+modo\s+(?:de\s+)?`, // "el modo solo lectura no se respeta"
+  String.raw`\b(?:toolchain|sistema\s+de\s+archivos|directorio|carpeta|cach[eé]|volumen|montaje|disco|archivo|fichero|propiedad|campo)\s+(?:es|est[aá])\s+(?:montad[oa]\s+)?(?:de\s+|en\s+|como\s+)?`,
+  String.raw`\bmontad[oa]s?\s+(?:en\s+|como\s+)?(?:de\s+)?`,
+].join('|')})$`, 'i');
+// "read only <object>" as a verb ("read only what you need"); spaced form only.
+const VERB_AFTER = /^\s+(?:what|whatever|which|the|those|these|this|that|a|an|files?|relevant|necessary|needed|enough|once|parts?|lines?|sections?|regions?|it|them|its|their|your)\b/i;
+// A property of a thing, not of the task: "a read-only file system error".
+const DESCRIPTOR_AFTER = /^[-\s]+(?:file\s*systems?|fs|mounts?|volumes?|binds?|propert(?:y|ies)|fields?|objects?|attributes?|modifiers?|members?|variables?|arrays?|param(?:eter)?s?|props?|getters?|accessors?|structs?|types?|interfaces?|ref(?:erence)?s?|replicas?|transactions?|flags?|options?|settings?)\b/i;
+
+/** Whether one "read-only" / "solo lectura" mention reads as a request, not a description. */
+function readOnlyMentionIsRequest(prompt: string, index: number, mention: string): boolean {
+  const before = prompt.slice(Math.max(0, index - READ_ONLY_CONTEXT), index);
+  const after = prompt.slice(index + mention.length, index + mention.length + READ_ONLY_CONTEXT);
+  if (DESCRIPTIVE_BEFORE.test(before)) return false;
+  if (/^read\s/i.test(mention) && VERB_AFTER.test(after)) return false;
+  return !DESCRIPTOR_AFTER.test(after);
+}
+
 export function requestsReadOnly(prompt: string): boolean {
-  return typeof prompt === 'string' && READ_ONLY_REQUEST_PATTERN.test(prompt);
+  if (typeof prompt !== 'string') return false;
+  if (PROHIBITION_PATTERN.test(prompt)) return true;
+  for (const m of prompt.matchAll(READ_ONLY_MENTION)) {
+    if (readOnlyMentionIsRequest(prompt, m.index ?? 0, m[0])) return true;
+  }
+  return false;
 }
 
 export function countExplorationReads(toolsUsed: ToolUseRecord[]): number {
